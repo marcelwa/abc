@@ -499,6 +499,28 @@ int If_CutCompareArea( If_Man_t * p, If_Cut_t ** ppC0, If_Cut_t ** ppC1 )
   SeeAlso     []
 
 ***********************************************************************/
+/* ------------------------------------------------------------------------- *
+ * Delay-mode tie-break order (agentic-synthesis).                             *
+ *                                                                            *
+ * In delay sort mode ABC breaks ties between equally fast cuts on the leaf    *
+ * count first and on area only afterwards.  Leaf count is a proxy for area    *
+ * that is valid when every cut costs one LUT; under Boolean decomposition     *
+ * (-Z / -U) it is not, because a wide cut may decompose into two LUTs while a *
+ * narrower one needs three.  IF_SORT_AREA_FIRST=1 swaps the two keys so that  *
+ * area flow -- which carries the decomposition's true LUT cost through        *
+ * If_CutLutArea -- outranks the leaf count.                                   *
+ * ------------------------------------------------------------------------- */
+static inline int If_SortAreaFirst()
+{
+    static int Cached = -1;
+    if ( Cached < 0 )
+    {
+        const char * pName = getenv( "IF_SORT_AREA_FIRST" );
+        Cached = ( pName != NULL && pName[0] != '\0' && atoi(pName) != 0 );
+    }
+    return Cached;
+}
+
 static inline int If_ManSortCompare( If_Man_t * p, If_Cut_t * pC0, If_Cut_t * pC1 )
 {
     if ( p->pPars->fPower )
@@ -616,14 +638,24 @@ static inline int If_ManSortCompare( If_Man_t * p, If_Cut_t * pC0, If_Cut_t * pC
                 return -1;
             if ( pC0->Delay > pC1->Delay + p->fEpsilon )
                 return 1;
-            if ( pC0->nLeaves < pC1->nLeaves )
-                return -1;
-            if ( pC0->nLeaves > pC1->nLeaves )
-                return 1;
+            if ( !If_SortAreaFirst() )
+            {
+                if ( pC0->nLeaves < pC1->nLeaves )
+                    return -1;
+                if ( pC0->nLeaves > pC1->nLeaves )
+                    return 1;
+            }
             if ( pC0->Area < pC1->Area - p->fEpsilon )
                 return -1;
             if ( pC0->Area > pC1->Area + p->fEpsilon )
                 return 1;
+            if ( If_SortAreaFirst() )
+            {
+                if ( pC0->nLeaves < pC1->nLeaves )
+                    return -1;
+                if ( pC0->nLeaves > pC1->nLeaves )
+                    return 1;
+            }
             if ( pC0->Edge < pC1->Edge - p->fEpsilon )
                 return -1;
             if ( pC0->Edge > pC1->Edge + p->fEpsilon )
