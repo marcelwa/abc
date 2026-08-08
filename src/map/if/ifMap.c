@@ -68,6 +68,19 @@ static FILE * If_CutSelStatsFile()
     return State == 1 ? pFile : NULL;
 }
 
+/* Allow cuts wider than nLutDecSize to be generated in every mapping pass, not just the
+ * first one.  See the use site in If_ObjPerformMappingAnd. */
+static int If_LutDecWideAll()
+{
+    static int Cached = -1;
+    if ( Cached < 0 )
+    {
+        const char * pName = getenv( "IF_LUTDEC_WIDE_ALL" );
+        Cached = ( pName != NULL && pName[0] != '\0' && atoi(pName) != 0 );
+    }
+    return Cached;
+}
+
 ////////////////////////////////////////////////////////////////////////
 ///                     FUNCTION DEFINITIONS                         ///
 ////////////////////////////////////////////////////////////////////////
@@ -343,7 +356,13 @@ IfMapBestCutDone:
             if ( !If_CutMergeOrdered( p, pCut0, pCut1, pCut ) )
                 continue;
         }
-        if ( p->pPars->fUserLutDec && !fFirst && (int)pCut->nLeaves > p->pPars->nLutDecSize )
+        /* Cuts wider than the decomposition LUT size are generated only in the very first
+         * mapping pass; every later pass sees decomposable cuts only if one survived as the
+         * node's incumbent best cut.  All of ACD's structural choice therefore happens once,
+         * under a delay-first objective.  IF_LUTDEC_WIDE_ALL=1 lifts the restriction so the
+         * area-flow and exact-area passes can also propose decompositions. */
+        if ( p->pPars->fUserLutDec && !fFirst && (int)pCut->nLeaves > p->pPars->nLutDecSize
+             && !If_LutDecWideAll() )
             continue;
         if ( pObj->fSpec && pCut->nLeaves == (unsigned)p->pPars->nLutSize )
             continue;
