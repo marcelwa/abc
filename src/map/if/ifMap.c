@@ -31,6 +31,43 @@ extern char * Dau_DsdMerge( char * pDsd0i, int * pPerm0, char * pDsd1i, int * pP
 extern int    If_CutDelayRecCost3( If_Man_t* p, If_Cut_t* pCut, If_Obj_t * pObj );
 extern int    Abc_ExactDelayCost( word * pTruth, int nVars, int * pArrTimeProfile, char * pPerm, int * Cost, int AigLevel );
 
+/* ------------------------------------------------------------------------- *
+ * Cut-selection instrumentation (agentic-synthesis).                          *
+ *                                                                            *
+ * Inert unless the environment variable IF_CUTSEL_STATS names a file.  When   *
+ * enabled and the mapper is running Boolean decomposition (-Z / -U), one CSV  *
+ * record is emitted per (mapping pass, AND node): the ACD LUT cost of the cut *
+ * the mapper actually keeps, against the cheapest ACD cost among all cuts it  *
+ * evaluated for that node -- both unconditionally and restricted to cuts that *
+ * are no slower than the kept one.  This answers whether the cut-selection    *
+ * cost model rewards a cheaper decomposition at all, which gates any further  *
+ * investment in lowering the column multiplicity.                             *
+ * ------------------------------------------------------------------------- */
+#define IF_CUTSEL_MAX_SEEN 1024
+
+static int If_CutSelPass = 0;
+
+static FILE * If_CutSelStatsFile()
+{
+    static FILE * pFile = NULL;
+    static int State = -1;
+    if ( State < 0 )
+    {
+        const char * pName = getenv( "IF_CUTSEL_STATS" );
+        if ( pName != NULL && pName[0] != '\0' )
+        {
+            pFile = fopen( pName, "a" );
+            State = (pFile != NULL);
+            if ( State )
+                fprintf( pFile, "#pass,mode,sortmode,objid,nrefs,nleaves,delay,cost,area,ncuts,nseen,"
+                                "mincost_any,delay_mincost_any,mincost_nopenalty,nleaves_mincost_nopenalty\n" );
+        }
+        else
+            State = 0;
+    }
+    return State == 1 ? pFile : NULL;
+}
+
 ////////////////////////////////////////////////////////////////////////
 ///                     FUNCTION DEFINITIONS                         ///
 ////////////////////////////////////////////////////////////////////////
@@ -170,6 +207,12 @@ void If_ObjPerformMappingAnd( If_Man_t * p, If_Obj_t * pObj, int Mode, int fPrep
     int fSave0 = p->pPars->fDelayOpt || p->pPars->fDelayOptLut || p->pPars->fDsdBalance || p->pPars->fUserRecLib || p->pPars->fUserSesLib || p->pPars->fUserLutDec || p->pPars->fUserLut2D ||
         p->pPars->fUseDsdTune || p->pPars->fUseCofVars || p->pPars->fUseAndVars || p->pPars->fUse34Spec || p->pPars->pLutStruct || p->pPars->pFuncCell2 || p->pPars->fUseCheck1 || p->pPars->fUseCheck2 || p->pPars->fEnableCheck07;
     int fUseAndCut = (p->pPars->nAndDelay > 0) || (p->pPars->nAndArea > 0);
+    /* cut-selection instrumentation: every cut evaluated for this node, before eviction */
+    FILE * pCutSelFile = (p->pPars->fUserLutDec || p->pPars->fUserLut2D) ? If_CutSelStatsFile() : NULL;
+    static unsigned CutSelCost[IF_CUTSEL_MAX_SEEN];
+    static float    CutSelDelay[IF_CUTSEL_MAX_SEEN];
+    static int      CutSelLeaves[IF_CUTSEL_MAX_SEEN];
+    int nCutSelSeen = 0;
     assert( !If_ObjIsAnd(pObj->pFanin0) || pObj->pFanin0->pCutSet->nCuts > 0 );
     assert( !If_ObjIsAnd(pObj->pFanin1) || pObj->pFanin1->pCutSet->nCuts > 0 );
 
@@ -256,6 +299,13 @@ IfMapBestCutDone:
         // save the best cut from the previous iteration
         if ( !fPreprocess || pCut->nLeaves <= 1 )
             If_CutCopy( p, pCutSet->ppCuts[pCutSet->nCuts++], pCut );
+        if ( pCutSelFile && nCutSelSeen < IF_CUTSEL_MAX_SEEN )
+        {
+            CutSelCost[nCutSelSeen] = pCut->Cost;
+            CutSelDelay[nCutSelSeen] = pCut->Delay;
+            CutSelLeaves[nCutSelSeen] = pCut->nLeaves;
+            nCutSelSeen++;
+        }
     }
 
     // generate cuts
@@ -544,6 +594,13 @@ IfMapCutEvalDone:
         if ( p->pPars->fPower )
             pCut->Power = (Mode == 2)? If_CutPowerDerefed( p, pCut, pObj ) : If_CutPowerFlow( p, pCut, pObj );
 //        pCut->AveRefs = (Mode == 0)? (float)0.0 : If_CutAverageRefs( p, pCut );
+        if ( pCutSelFile && nCutSelSeen < IF_CUTSEL_MAX_SEEN )
+        {
+            CutSelCost[nCutSelSeen] = pCut->Cost;
+            CutSelDelay[nCutSelSeen] = pCut->Delay;
+            CutSelLeaves[nCutSelSeen] = pCut->nLeaves;
+            nCutSelSeen++;
+        }
         // insert the cut into storage
         If_CutSort( p, pCutSet, pCut );
 //        If_CutTraverse( p, pObj, pCut );
@@ -551,6 +608,28 @@ IfMapCutEvalDone:
     assert( pCutSet->nCuts > 0 );
 //    If_CutVerifyCuts( pCutSet, !p->pPars->fUseTtPerm );
 
+    // cut-selection instrumentation: kept cut versus the cheapest decomposition available
+    if ( pCutSelFile && pCutSet->nCuts > 0 && pCutSet->ppCuts[0]->nLeaves > 1 )
+    {
+        If_Cut_t * pKeep = pCutSet->ppCuts[0];
+        unsigned MinAny = IF_COST_MAX, MinFree = IF_COST_MAX;
+        float DelayMinAny = 0;
+        int LeavesMinFree = 0, s;
+        for ( s = 0; s < nCutSelSeen; s++ )
+        {
+            if ( CutSelLeaves[s] <= 1 || CutSelCost[s] >= IF_COST_MAX )
+                continue;
+            if ( CutSelCost[s] < MinAny )
+                MinAny = CutSelCost[s], DelayMinAny = CutSelDelay[s];
+            if ( CutSelDelay[s] <= pKeep->Delay + p->fEpsilon && CutSelCost[s] < MinFree )
+                MinFree = CutSelCost[s], LeavesMinFree = CutSelLeaves[s];
+        }
+        fprintf( pCutSelFile, "%d,%d,%d,%d,%d,%d,%.1f,%u,%.3f,%d,%d,%u,%.1f,%u,%d\n",
+            If_CutSelPass, Mode, p->SortMode, pObj->Id, pObj->nRefs,
+            (int)pKeep->nLeaves, pKeep->Delay,
+            pKeep->Cost, pKeep->Area, pCutSet->nCuts, nCutSelSeen,
+            MinAny, DelayMinAny, MinFree, LeavesMinFree );
+    }
     // update the best cut
     if ( !fPreprocess || pCutSet->ppCuts[0]->Delay <= pObj->Required + p->fEpsilon )
     {
@@ -690,6 +769,7 @@ int If_ManPerformMappingRound( If_Man_t * p, int nCutsUsed, int Mode, int fPrepr
     abctime clk = Abc_Clock();
     float arrTime;
     assert( Mode >= 0 && Mode <= 2 );
+    If_CutSelPass++;
     p->nBestCutSmall[0] = p->nBestCutSmall[1] = 0;
     // set the sorting function
     if ( Mode || p->pPars->fArea ) // area
