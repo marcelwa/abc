@@ -62,6 +62,12 @@ struct Sbl_Man_t_
     int            DelayMax;     // external delay
     int            nEdges;       // the number of edges
     int            fDelay;       // delay mode
+    int            fLevelGuard;  // level-guard mode (LUT levels, exact, with rollback)
+    int            LevelGuard;   // global LUT level bound maintained by the guard
+    int            nGuardRejs;   // window solutions rejected by the in-solver level check
+    int            nGuardRolls;  // window solutions rolled back after commit
+    int            nGuardDeeps;  // equal-size solutions accepted for reducing the level
+    Vec_Wec_t *    vMapSave;     // saved mapping of the window (for rollback)
     int            fReverse;     // reverse windowing
     int            fVerbose;     // verbose
     int            fVeryVerbose; // verbose
@@ -152,6 +158,7 @@ Sbl_Man_t * Sbl_ManAlloc( Gia_Man_t * pGia, int Number )
     p->vWindow    = Vec_WecAlloc( 128 );
     p->vPath      = Vec_IntAlloc( 32 );
     p->vEdges     = Vec_IntAlloc( 32 );
+    p->vMapSave   = Vec_WecAlloc( 128 );
     // cuts
     p->vCutsI1    = Vec_WrdAlloc( 1000 );     // input bit patterns
     p->vCutsI2    = Vec_WrdAlloc( 1000 );     // input bit patterns
@@ -231,6 +238,7 @@ void Sbl_ManStop( Sbl_Man_t * p )
     Vec_WecFree( p->vWindow );
     Vec_IntFree( p->vPath );
     Vec_IntFree( p->vEdges );
+    Vec_WecFree( p->vMapSave );
     // cuts
     Vec_WrdFree( p->vCutsI1 );
     Vec_WrdFree( p->vCutsI2 );
@@ -302,10 +310,70 @@ void Sbl_ManGetCurrentMapping( Sbl_Man_t * p )
 
 /**Function*************************************************************
 
+  Synopsis    [Level guard: exact global LUT level, with save/restore.]
+
+  Description [Gia_ManForEachLut2 visits objects in increasing ID order,
+  which is topological in a GIA, so one forward pass computes the levels.
+  Levels are counted over LUTs only, with all CIs at level 0 -- the same
+  definition the EPFL 6-LUT depth metric uses.]
+
+  SideEffects []
+
+  SeeAlso     []
+
+***********************************************************************/
+int Sbl_ManLevelGlobal( Gia_Man_t * pGia )
+{
+    Vec_Int_t * vFanins, * vLevs = Vec_IntStart( Gia_ManObjNum(pGia) );
+    int k, iLut, iFan, Level, LevelMax = 0;
+    Gia_ManForEachLut2( pGia, iLut )
+    {
+        Level   = 0;
+        vFanins = Gia_ObjLutFanins2( pGia, iLut );
+        Vec_IntForEachEntry( vFanins, iFan, k )
+            Level = Abc_MaxInt( Level, Vec_IntEntry(vLevs, iFan) + 1 );
+        Vec_IntWriteEntry( vLevs, iLut, Level );
+        LevelMax = Abc_MaxInt( LevelMax, Level );
+    }
+    Vec_IntFree( vLevs );
+    return LevelMax;
+}
+void Sbl_ManSaveMapping( Sbl_Man_t * p )
+{
+    int i, iObj;
+    Vec_WecClear( p->vMapSave );
+    Vec_WecInit( p->vMapSave, Vec_IntSize(p->vAnds) );
+    Vec_IntForEachEntry( p->vAnds, iObj, i )
+        Vec_IntAppend( Vec_WecEntry(p->vMapSave, i), Vec_WecEntry(p->pGia->vMapping2, iObj) );
+}
+void Sbl_ManRestoreMapping( Sbl_Man_t * p )
+{
+    Vec_Int_t * vObj, * vSave;
+    int i, b, iObj, iTemp;
+    // undo the reference counts and the fanin lists written by Sbl_ManUpdateMapping
+    Vec_IntForEachEntry( p->vAnds, iObj, i )
+    {
+        vObj = Vec_WecEntry( p->pGia->vMapping2, iObj );
+        Vec_IntForEachEntry( vObj, iTemp, b )
+            Gia_ObjLutRefDecId( p->pGia, iTemp );
+        Vec_IntClear( vObj );
+    }
+    Vec_IntForEachEntry( p->vAnds, iObj, i )
+    {
+        vSave = Vec_WecEntry( p->vMapSave, i );
+        vObj  = Vec_WecEntry( p->pGia->vMapping2, iObj );
+        Vec_IntAppend( vObj, vSave );
+        Vec_IntForEachEntry( vSave, iTemp, b )
+            Gia_ObjLutRefIncId( p->pGia, iTemp );
+    }
+}
+
+/**Function*************************************************************
+
   Synopsis    [Timing computation.]
 
   Description []
-               
+
   SideEffects []
 
   SeeAlso     []
@@ -475,7 +543,8 @@ int Sbl_ManEvaluateMapping( Sbl_Man_t * p, int DelayGlo )
     abctime clk = Abc_Clock();
     Vec_Int_t * vFanins;
     int i, iLut = -1, iAnd, Delay, Required;
-    if ( p->pGia->vEdge1 )
+    // the level guard is defined over LUT levels, never over the edge-delay model
+    if ( p->pGia->vEdge1 && !p->fLevelGuard )
         return Sbl_ManEvaluateMappingEdge( p, DelayGlo );
     Vec_IntClear( p->vPath );
     // derive timing
@@ -539,8 +608,8 @@ void Sbl_ManUpdateMapping( Sbl_Man_t * p )
 //    Gia_Obj_t * pObj;
     Vec_Int_t * vObj;
     word CutI1, CutI2, CutN1, CutN2;
-    int i, c, b, iObj, iTemp; 
-    assert( Vec_IntSize(p->vSolBest) < Vec_IntSize(p->vSolInit) );
+    int i, c, b, iObj, iTemp;
+    assert( Vec_IntSize(p->vSolBest) <= Vec_IntSize(p->vSolInit) );
     Vec_IntForEachEntry( p->vAnds, iObj, i )
     {
         vObj = Vec_WecEntry(p->pGia->vMapping2, iObj);
@@ -1100,9 +1169,11 @@ int Sbl_ManTestSat( Sbl_Man_t * p, int iPivot )
         // check the timing
         if ( status == l_True )
         {
-            if ( p->fDelay && !Sbl_ManEvaluateMapping(p, p->DelayMax) )
+            if ( (p->fDelay || p->fLevelGuard) &&
+                 !Sbl_ManEvaluateMapping(p, p->fLevelGuard ? p->LevelGuard : p->DelayMax) )
             {
                 int iLit, value;
+                p->nGuardRejs += p->fLevelGuard;
                 if ( p->fVeryVerbose )
                 {
                     printf( "Critical path of length (%d) is detected:   ", Vec_IntSize(p->vPath) );
@@ -1150,10 +1221,37 @@ int Sbl_ManTestSat( Sbl_Man_t * p, int iPivot )
     }
 
     // update solution
-    if ( Vec_IntSize(p->vSolBest) > 0 && Vec_IntSize(p->vSolBest) < Vec_IntSize(p->vSolInit) )
+    if ( Vec_IntSize(p->vSolBest) > 0 && Vec_IntSize(p->vSolBest) <= Vec_IntSize(p->vSolInit) &&
+         (p->fLevelGuard || Vec_IntSize(p->vSolBest) < Vec_IntSize(p->vSolInit)) )
     {
         int nDelayCur, nEdgesCur = 0;
-        Sbl_ManUpdateMapping( p );
+        int fSmaller = Vec_IntSize(p->vSolBest) < Vec_IntSize(p->vSolInit);
+        if ( p->fLevelGuard )
+        {
+            // commit, then re-derive the exact global LUT level and roll back on a
+            // violation; the in-solver check above should make this unreachable, so a
+            // non-zero rollback count is a bug report, not a tuning knob
+            int LevelNew;
+            Sbl_ManSaveMapping( p );
+            Sbl_ManUpdateMapping( p );
+            LevelNew = Sbl_ManLevelGlobal( p->pGia );
+            // lexicographic (levels, LUTs): never give up a level, and take an
+            // equal-size move only when it strictly reduces the global level
+            if ( LevelNew > p->LevelGuard || (LevelNew == p->LevelGuard && !fSmaller) )
+            {
+                Sbl_ManRestoreMapping( p );
+                p->nGuardRolls += (LevelNew > p->LevelGuard);
+                p->timeTotal += Abc_Clock() - p->timeStart;
+                return 1;
+            }
+            if ( LevelNew < p->LevelGuard )
+            {
+                p->nGuardDeeps += !fSmaller;
+                p->LevelGuard = LevelNew;   // the ratchet only ever tightens
+            }
+        }
+        else
+            Sbl_ManUpdateMapping( p );
         if ( p->pGia->vEdge1 )
         {
             nDelayCur = Gia_ManEvalEdgeDelay( p->pGia );
@@ -1189,15 +1287,16 @@ void Sbl_ManPrintRuntime( Sbl_Man_t * p )
     ABC_PRTP( "Other ", p->timeOther,   p->timeTotal );
     ABC_PRTP( "ALL   ", p->timeTotal,   p->timeTotal );
 }
-void Gia_ManLutSat( Gia_Man_t * pGia, int LutSize, int nNumber, int nImproves, int nBTLimit, int DelayMax, int nEdges, int fDelay, int fReverse, int fVerbose, int fVeryVerbose )
+void Gia_ManLutSat( Gia_Man_t * pGia, int LutSize, int nNumber, int nImproves, int nBTLimit, int DelayMax, int nEdges, int fDelay, int fLevelGuard, int fReverse, int fVerbose, int fVeryVerbose )
 {
-    int iLut, nImproveCount = 0;
+    int iLut, nImproveCount = 0, LevelFinal = 0;
     Sbl_Man_t * p   = Sbl_ManAlloc( pGia, nNumber );
     p->LutSize      = LutSize;      // LUT size
     p->nBTLimit     = nBTLimit;     // conflicts
     p->DelayMax     = DelayMax;     // external delay
     p->nEdges       = nEdges;       // the number of edges
     p->fDelay       = fDelay;       // delay mode
+    p->fLevelGuard  = fLevelGuard;  // level-guard mode
     p->fReverse     = fReverse;     // reverse windowing
     p->fVerbose     = fVerbose | fVeryVerbose;
     p->fVeryVerbose = fVeryVerbose;
@@ -1207,7 +1306,16 @@ void Gia_ManLutSat( Gia_Man_t * pGia, int LutSize, int nNumber, int nImproves, i
     if ( fDelay && pGia->vEdge1 && p->DelayMax == 0 )
         p->DelayMax = Gia_ManEvalEdgeDelay( pGia );
     // iterate through the internal nodes
+    // (Gia_ManComputeOneWinStart is what builds pGia->vMapping2, so every use of the
+    //  Lut2 mapping -- including the level guard -- has to sit inside this bracket)
     Gia_ManComputeOneWinStart( pGia, nNumber, fReverse );
+    // freeze the level bound: DelayMax, if given, otherwise the level of the input mapping
+    if ( fLevelGuard )
+    {
+        p->LevelGuard = DelayMax ? DelayMax : Sbl_ManLevelGlobal( pGia );
+        if ( p->fVerbose )
+        printf( "Level guard: bound is %d LUT levels; no window may raise it.\n", p->LevelGuard );
+    }
     Gia_ManForEachLut2( pGia, iLut )
     {
         if ( Sbl_ManTestSat( p, iLut ) != 2 )
@@ -1215,10 +1323,15 @@ void Gia_ManLutSat( Gia_Man_t * pGia, int LutSize, int nNumber, int nImproves, i
         if ( ++nImproveCount == nImproves )
             break;
     }
+    if ( fLevelGuard )
+        LevelFinal = Sbl_ManLevelGlobal( pGia );
     Gia_ManComputeOneWin( pGia, -1, NULL, NULL, NULL, NULL );
     if ( p->fVerbose )
-    printf( "Tried = %d. Used = %d. HashWin = %d. SmallWin = %d. LargeWin = %d. IterOut = %d.  SAT runs = %d.\n", 
+    printf( "Tried = %d. Used = %d. HashWin = %d. SmallWin = %d. LargeWin = %d. IterOut = %d.  SAT runs = %d.\n",
         p->nTried, p->nImproved, p->nHashWins, p->nSmallWins, p->nLargeWins, p->nIterOuts, p->nRuns );
+    if ( p->fVerbose && fLevelGuard )
+    printf( "Level guard: rejected = %d. rolled back = %d. equal-size level gains = %d. final level = %d.\n",
+        p->nGuardRejs, p->nGuardRolls, p->nGuardDeeps, LevelFinal );
     if ( p->fVerbose )
     Sbl_ManPrintRuntime( p );
     Sbl_ManStop( p );
