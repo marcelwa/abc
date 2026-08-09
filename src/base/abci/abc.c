@@ -48334,11 +48334,12 @@ usage:
 ***********************************************************************/
 int Abc_CommandAbc9SatLut( Abc_Frame_t * pAbc, int argc, char ** argv )
 {
-    extern void Gia_ManLutSat( Gia_Man_t * p, int LutSize, int nNumber, int nImproves, int nBTLimit, int DelayMax, int nEdges, int fDelay, int fLevelGuard, int fReverse, int fVerbose, int fVeryVerbose );
+    extern void Gia_ManLutSat( Gia_Man_t * p, int LutSize, int nNumber, int nImproves, int nBTLimit, int DelayMax, int nEdges, int fDelay, int fLevelGuard, int nExcBudget, int nExcWindows, int fDescend, int fReverse, int fVerbose, int fVeryVerbose );
     int c, LutSize = 0, nNumber = 32, nImproves = 0, nBTLimit = 100, DelayMax = 0, nEdges = 0;
-    int fDelay = 0, fLevelGuard = 0, fReverse = 0, fVeryVerbose = 0, fVerbose = 0;
+    int nExcBudget = 0, nExcWindows = 64;
+    int fDelay = 0, fLevelGuard = 0, fDescend = 0, fReverse = 0, fVeryVerbose = 0, fVerbose = 0;
     Extra_UtilGetoptReset();
-    while ( ( c = Extra_UtilGetopt( argc, argv, "NICDQdGrwvh" ) ) != EOF )
+    while ( ( c = Extra_UtilGetopt( argc, argv, "NICDQBWdGPrwvh" ) ) != EOF )
     {
         switch ( c )
         {
@@ -48392,11 +48393,32 @@ int Abc_CommandAbc9SatLut( Abc_Frame_t * pAbc, int argc, char ** argv )
             nEdges = atoi(argv[globalUtilOptind]);
             globalUtilOptind++;
             break;
+        case 'B':
+            if ( globalUtilOptind >= argc )
+            {
+                Abc_Print( -1, "Command line switch \"-B\" should be followed by a positive integer.\n" );
+                goto usage;
+            }
+            nExcBudget = atoi(argv[globalUtilOptind]);
+            globalUtilOptind++;
+            break;
+        case 'W':
+            if ( globalUtilOptind >= argc )
+            {
+                Abc_Print( -1, "Command line switch \"-W\" should be followed by a positive integer.\n" );
+                goto usage;
+            }
+            nExcWindows = atoi(argv[globalUtilOptind]);
+            globalUtilOptind++;
+            break;
         case 'd':
             fDelay ^= 1;
             break;
         case 'G':
             fLevelGuard ^= 1;
+            break;
+        case 'P':
+            fDescend ^= 1;
             break;
         case 'r':
             fReverse ^= 1;
@@ -48427,11 +48449,11 @@ int Abc_CommandAbc9SatLut( Abc_Frame_t * pAbc, int argc, char ** argv )
     if ( LutSize > 6 )
         Abc_Print( 0, "Current AIG is mapped into %d-LUTs (only 6-LUT mapping is currently supported).\n", Gia_ManLutSizeMax(pAbc->pGia) );
     else
-        Gia_ManLutSat( pAbc->pGia, LutSize, nNumber, nImproves, nBTLimit, DelayMax, nEdges, fDelay, fLevelGuard, fReverse, fVerbose, fVeryVerbose );
+        Gia_ManLutSat( pAbc->pGia, LutSize, nNumber, nImproves, nBTLimit, DelayMax, nEdges, fDelay, fLevelGuard, nExcBudget, nExcWindows, fDescend, fReverse, fVerbose, fVeryVerbose );
     return 0;
 
 usage:
-    Abc_Print( -2, "usage: &satlut [-NICDQ num] [-dGrwvh]\n" );
+    Abc_Print( -2, "usage: &satlut [-NICDQBW num] [-dGPrwvh]\n" );
     Abc_Print( -2, "\t           performs SAT-based remapping of the LUT-mapped network\n" );
     Abc_Print( -2, "\t-N num   : the limit on AIG nodes in the window (num <= 128) [default = %d]\n", nNumber );
     Abc_Print( -2, "\t-I num   : the limit on the number of improved windows [default = %d]\n", nImproves );
@@ -48443,6 +48465,14 @@ usage:
     Abc_Print( -2, "\t           global LUT level (bounded by -D, if given, else by the input's\n" );
     Abc_Print( -2, "\t           level), and an equal-size window is taken only if it lowers it\n" );
     Abc_Print( -2, "\t           [default = %s]\n", fLevelGuard? "yes": "no" );
+    Abc_Print( -2, "\t-B num   : with -G, the bounded level excursion: a window may raise the\n" );
+    Abc_Print( -2, "\t           level by up to num above the bound if the excess is repaid by\n" );
+    Abc_Print( -2, "\t           later windows, else the whole excursion is rolled back [default = %d]\n", nExcBudget );
+    Abc_Print( -2, "\t-W num   : the number of repayment windows one excursion may spend, and\n" );
+    Abc_Print( -2, "\t           the window budget of the -P sweep [default = %d]\n", nExcWindows );
+    Abc_Print( -2, "\t-P       : with -G, spends the invocation on a critical-path descent sweep\n" );
+    Abc_Print( -2, "\t           that only accepts covers strictly lowering the global LUT level\n" );
+    Abc_Print( -2, "\t           [default = %s]\n", fDescend? "yes": "no" );
     Abc_Print( -2, "\t-r       : toggles using reverse search [default = %s]\n", fReverse? "yes": "no" );
     Abc_Print( -2, "\t-v       : toggles verbose output [default = %s]\n", fVerbose? "yes": "no" );
     Abc_Print( -2, "\t-h       : prints the command usage\n");

@@ -72,6 +72,25 @@ struct Sbl_Man_t_
     int            nGuardRejs;   // window solutions rejected by the in-solver guard test
     int            nGuardRolls;  // window solutions rolled back after commit
     int            nGuardDeeps;  // equal-size solutions accepted for reducing the level
+    // D6b: bounded level excursion with repayment-or-rollback
+    int            nExcBudget;   // levels the guard may temporarily give up (0 = plain D6)
+    int            nExcWindows;  // repayment windows one excursion is allowed to spend
+    int            fDescend;     // level-descent sweep only (repayment machinery, no debt)
+    int            fRepaying;    // inside a repayment window: demand slack >= 1 at the roots
+    int            LevelCur;     // exact global LUT level of the incumbent mapping
+    int            fInExc;       // an excursion is currently open
+    int            ExcLevel0;    // level at the moment the open excursion started
+    int            ExcLuts0;     // LUT count at the moment the open excursion started
+    Vec_Wec_t *    vMapExc;      // whole-mapping snapshot taken when the excursion opened
+    Vec_Int_t *    vRefExc;      // LUT reference counts at the same moment
+    Vec_Int_t *    vCrit;        // LUTs on some critical path (the repayment pivots)
+    Vec_Int_t *    vHeight;      // longest LUT path from a node to a PO
+    int            nExcOpen;     // excursions opened
+    int            nExcPaid;     // excursions repaid and kept
+    int            nExcBack;     // excursions rolled back unrepaid
+    int            nExcLutsBack; // LUTs handed back by the rolled-back excursions
+    int            nExcLutsKept; // LUTs kept by the repaid excursions
+    int            nDescWins;    // windows that strictly lowered the global level
     // window
     Gia_Man_t *    pGia;
     Vec_Int_t *    vLeaves;      // leaf nodes
@@ -153,6 +172,10 @@ Sbl_Man_t * Sbl_ManAlloc( Gia_Man_t * pGia, int Number )
     p->vRoots     = Vec_IntAlloc( p->nVars );
     p->vRootVars  = Vec_IntAlloc( p->nVars );
     p->vMapSave   = Vec_WecAlloc( 128 );
+    p->vMapExc    = Vec_WecAlloc( 128 );
+    p->vRefExc    = Vec_IntAlloc( 128 );
+    p->vCrit      = Vec_IntAlloc( 128 );
+    p->vHeight    = Vec_IntAlloc( 128 );
     p->pHash      = Hsh_VecManStart( 1000 );
     // timing
     p->vArrs      = Vec_IntAlloc( 0 );
@@ -233,6 +256,10 @@ void Sbl_ManStop( Sbl_Man_t * p )
     Vec_IntFree( p->vRoots );
     Vec_IntFree( p->vRootVars );
     Vec_WecFree( p->vMapSave );
+    Vec_WecFree( p->vMapExc );
+    Vec_IntFree( p->vRefExc );
+    Vec_IntFree( p->vCrit );
+    Vec_IntFree( p->vHeight );
     Hsh_VecManStop( p->pHash );
     // timing
     Vec_IntFree( p->vArrs );
@@ -393,6 +420,101 @@ void Sbl_ManGetCurrentMapping( Sbl_Man_t * p )
     }
 }
 
+/**Function*************************************************************
+
+  Synopsis    [D6b: whole-mapping snapshot, LUT count, critical-path pivots.]
+
+  Description [The window-local save above can only undo the last window. A
+  bounded level excursion spans several windows, so it needs a snapshot of the
+  entire Lut2 mapping (fanin lists plus reference counts) taken at the moment
+  the excursion opens, and restored wholesale if the excursion is not repaid.
+  Both are O(|N|) and are taken only on committed windows, so they do not show
+  up next to the SAT time.]
+
+  SideEffects []
+
+  SeeAlso     []
+
+***********************************************************************/
+int Sbl_ManLutCount( Gia_Man_t * pGia )
+{
+    int iLut, Count = 0;
+    Gia_ManForEachLut2( pGia, iLut )
+        Count++;
+    return Count;
+}
+void Sbl_ManSnapshotAll( Sbl_Man_t * p )
+{
+    Vec_Int_t * vObj;
+    int i;
+    Vec_WecClear( p->vMapExc );
+    Vec_WecInit( p->vMapExc, Vec_WecSize(p->pGia->vMapping2) );
+    Vec_WecForEachLevel( p->pGia->vMapping2, vObj, i )
+        Vec_IntAppend( Vec_WecEntry(p->vMapExc, i), vObj );
+    Vec_IntClear( p->vRefExc );
+    for ( i = 0; i < Gia_ManObjNum(p->pGia); i++ )
+        Vec_IntPush( p->vRefExc, p->pGia->pLutRefs[i] );
+}
+void Sbl_ManRollbackAll( Sbl_Man_t * p )
+{
+    Vec_Int_t * vObj;
+    int i;
+    assert( Vec_WecSize(p->vMapExc) == Vec_WecSize(p->pGia->vMapping2) );
+    assert( Vec_IntSize(p->vRefExc) == Gia_ManObjNum(p->pGia) );
+    Vec_WecForEachLevel( p->pGia->vMapping2, vObj, i )
+    {
+        Vec_IntClear( vObj );
+        Vec_IntAppend( vObj, Vec_WecEntry(p->vMapExc, i) );
+    }
+    for ( i = 0; i < Gia_ManObjNum(p->pGia); i++ )
+        p->pGia->pLutRefs[i] = Vec_IntEntry( p->vRefExc, i );
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Collects the LUTs that lie on some critical path.]
+
+  Description [arr(g) is the LUT level of g and hgt(g) the longest LUT path
+  from g forward to a PO; g is critical iff arr(g) + hgt(g) equals the global
+  level. Increasing GIA id order is topological, so one forward pass gives arr
+  and one reverse pass gives hgt. These are the only pivots worth spending a
+  repayment window on: a window that does not contain a critical LUT cannot
+  lower the global level however good its cover is.]
+
+  SideEffects [Fills p->vCrit and p->vHeight. Returns the global level.]
+
+  SeeAlso     []
+
+***********************************************************************/
+int Sbl_ManCollectCritical( Sbl_Man_t * p )
+{
+    Gia_Man_t * pGia = p->pGia;
+    Vec_Int_t * vFanins, * vArrs = Vec_IntStart( Gia_ManObjNum(pGia) );
+    int i, iLut, iFan, Level, LevelMax = 0;
+    Gia_ManForEachLut2( pGia, iLut )
+    {
+        Level   = 0;
+        vFanins = Gia_ObjLutFanins2( pGia, iLut );
+        Vec_IntForEachEntry( vFanins, iFan, i )
+            Level = Abc_MaxInt( Level, Vec_IntEntry(vArrs, iFan) + 1 );
+        Vec_IntWriteEntry( vArrs, iLut, Level );
+        LevelMax = Abc_MaxInt( LevelMax, Level );
+    }
+    Vec_IntFill( p->vHeight, Gia_ManObjNum(pGia), 0 );
+    Gia_ManForEachLut2Reverse( pGia, iLut )
+    {
+        Level   = Vec_IntEntry( p->vHeight, iLut ) + 1;
+        vFanins = Gia_ObjLutFanins2( pGia, iLut );
+        Vec_IntForEachEntry( vFanins, iFan, i )
+            Vec_IntUpdateEntry( p->vHeight, iFan, Level );
+    }
+    Vec_IntClear( p->vCrit );
+    Gia_ManForEachLut2( pGia, iLut )
+        if ( Vec_IntEntry(vArrs, iLut) + Vec_IntEntry(p->vHeight, iLut) == LevelMax )
+            Vec_IntPush( p->vCrit, iLut );
+    Vec_IntFree( vArrs );
+    return LevelMax;
+}
 
 /**Function*************************************************************
 
@@ -589,7 +711,12 @@ int Sbl_ManEvaluateMapping( Sbl_Man_t * p, int DelayGlo )
     {
         Delay    = Vec_IntEntry( p->vArrs, iLut );
         Required = Vec_IntEntry( p->vReqs, iLut );
-        if ( Delay > Required ) // updated timing exceeded original timing
+        // D6b: a repayment window is not looking for a cover that merely fits the bound,
+        // it is looking for one that strictly beats it, so it demands one unit of slack
+        // at every root. Rejecting the zero-slack covers makes the existing critical-path
+        // blocking clause drive the solver towards a lower-level cover instead of
+        // stopping at the first cover that happens to fit.
+        if ( Delay + p->fRepaying > Required ) // updated timing exceeded original timing
             break;
     }
     p->timeTime += Abc_Clock() - clk;
@@ -635,8 +762,12 @@ void Sbl_ManUpdateMapping( Sbl_Man_t * p )
 //    Gia_Obj_t * pObj;
     Vec_Int_t * vObj;
     word CutI1, CutI2, CutN1, CutN2;
-    int i, c, b, iObj, iTemp; 
-    assert( Vec_IntSize(p->vSolBest) < Vec_IntSize(p->vSolInit) );
+    int i, c, b, iObj, iTemp;
+    // D6: under the level guard an equal-size cover may also be committed (it is admitted
+    // only when it strictly lowers the global level), so the stock strict-inequality
+    // assertion loosens to "no larger" exactly when the guard is active
+    assert( Vec_IntSize(p->vSolBest) < Vec_IntSize(p->vSolInit) ||
+            (p->fLevelGuard && Vec_IntSize(p->vSolBest) == Vec_IntSize(p->vSolInit)) );
     Vec_IntForEachEntry( p->vAnds, iObj, i )
     {
         vObj = Vec_WecEntry(p->pGia->vMapping2, iObj);
@@ -1082,7 +1213,11 @@ int Sbl_ManTestSat( Sbl_Man_t * p, int iPivot )
         return 0;
     }
     Hsh_VecManAdd( p->pHash, p->vAnds );
-    if ( nEntries == Hsh_VecSize(p->pHash) )
+    // D6b: a repayment window is allowed to revisit a window that the forward sweep has
+    // already tried. The hash key is the window's AND set, which is structural and does
+    // not move, but the incumbent cover over it does -- so the SAT instance built from it
+    // (vSolInit, StartSol, and the required times) is a different problem than last time.
+    if ( nEntries == Hsh_VecSize(p->pHash) && !p->fRepaying )
     {
         if ( p->fVeryVerbose )
         printf( "Obj %d: This window was already tried.\n", iPivot );
@@ -1197,9 +1332,13 @@ int Sbl_ManTestSat( Sbl_Man_t * p, int iPivot )
         if ( status == l_True )
         {
             // D6: under the level guard, the required-time ceiling is the frozen bound
-            // (not -D), and a rejection is counted separately from the plain -d one
+            // (not -D), and a rejection is counted separately from the plain -d one.
+            // D6b: the ceiling handed to the in-solver test is the bound plus the excursion
+            // budget. Sbl_ManCreateTiming clamps DelayMax to max(ceiling, current level),
+            // so this can only ever loosen the test by nExcBudget levels and the total rise
+            // above the bound is capped at nExcBudget no matter how many windows commit.
             if ( (p->fDelay || p->fLevelGuard) &&
-                 !Sbl_ManEvaluateMapping(p, p->fLevelGuard ? p->LevelGuard : p->DelayMax) )
+                 !Sbl_ManEvaluateMapping(p, p->fLevelGuard ? p->LevelGuard + p->nExcBudget : p->DelayMax) )
             {
                 int iLit, value;
                 p->nGuardRejs += p->fLevelGuard;
@@ -1266,22 +1405,69 @@ int Sbl_ManTestSat( Sbl_Man_t * p, int iPivot )
         }
         if ( p->fLevelGuard )
         {
-            // commit, then re-derive the exact global LUT level and roll back on a
-            // violation; the in-solver check above should make this unreachable, so a
-            // non-zero rollback count is a bug report, not a tuning knob
-            int LevelNew;
+            // commit, then re-derive the exact global LUT level and decide whether to keep
+            // the window. With nExcBudget == 0 and fRepaying == 0 this is exactly the D6
+            // rule: never give up a level, and take an equal-size move only when it
+            // strictly reduces the global level.
+            int LevelNew, fReject;
             Sbl_ManSaveMapping( p );
             Sbl_ManUpdateMapping( p );
             LevelNew = Sbl_ManLevelGlobal( p->pGia );
-            // lexicographic (levels, LUTs): never give up a level, and take an
-            // equal-size move only when it strictly reduces the global level
-            if ( LevelNew > p->LevelGuard || (LevelNew == p->LevelGuard && !fSmaller) )
+            if ( p->fRepaying )
+                // a repayment window earns its cost only by strictly lowering the level;
+                // the LUT count cannot rise here, the solver never asks for a bigger cover
+                fReject = LevelNew >= p->LevelCur;
+            else
+                // above the ceiling is always out; at or above the incumbent level is out
+                // unless the window pays for it by removing at least one LUT
+                fReject = LevelNew > p->LevelGuard + p->nExcBudget ||
+                          (!fSmaller && LevelNew >= p->LevelCur);
+            if ( fReject )
             {
                 Sbl_ManRestoreMapping( p );
-                p->nGuardRolls += (LevelNew > p->LevelGuard);
+                p->nGuardRolls += (LevelNew > p->LevelGuard + p->nExcBudget);
                 p->timeTotal += Abc_Clock() - p->timeStart;
                 return 1;
             }
+            if ( !p->fInExc && LevelNew > p->LevelGuard )
+            {
+                // this window opens an excursion: take the whole-mapping snapshot at the
+                // *pre-window* state, then re-apply the window on top of it
+                assert( fSmaller );
+                Sbl_ManRestoreMapping( p );
+                Sbl_ManSnapshotAll( p );
+                p->ExcLevel0 = p->LevelCur;
+                p->ExcLuts0  = Sbl_ManLutCount( p->pGia );
+                Sbl_ManUpdateMapping( p );
+                p->fInExc = 1;
+                p->nExcOpen++;
+            }
+            else if ( p->fInExc && LevelNew <= p->LevelGuard )
+            {
+                // repaid: the level is back at (or under) the bound. Within a window the
+                // solver never proposes a cover larger than the incumbent, so the LUT count
+                // is monotonically non-increasing across the excursion and the profit test
+                // below cannot fail -- it is checked rather than assumed.
+                int nLutsNow = Sbl_ManLutCount( p->pGia );
+                if ( LevelNew < p->LevelGuard || nLutsNow < p->ExcLuts0 )
+                {
+                    p->fInExc = 0;
+                    p->nExcPaid++;
+                    p->nExcLutsKept += p->ExcLuts0 - nLutsNow;
+                }
+                else
+                {
+                    // a wash: same level, same LUT count. Undo it rather than let the
+                    // ratchet drift through structurally equivalent states.
+                    Sbl_ManRollbackAll( p );
+                    p->fInExc = 0;
+                    p->nExcBack++;
+                    p->timeTotal += Abc_Clock() - p->timeStart;
+                    return 1;
+                }
+            }
+            p->nDescWins += (LevelNew < p->LevelCur);
+            p->LevelCur = LevelNew;
             if ( LevelNew < p->LevelGuard )
             {
                 p->nGuardDeeps += !fSmaller;
@@ -1311,6 +1497,64 @@ int Sbl_ManTestSat( Sbl_Man_t * p, int iPivot )
     p->timeTotal += Abc_Clock() - p->timeStart;
     return 1;
 }
+/**Function*************************************************************
+
+  Synopsis    [D6b: a sweep of repayment windows along the critical path.]
+
+  Description [Spends at most nWindows windows, each pivoted at a LUT that lies
+  on a critical path, each demanding a cover that strictly lowers the global
+  level. Whenever one succeeds the critical set has moved, so it is recollected
+  and the sweep restarts from the new critical path. With fUntilRepaid the sweep
+  stops the moment the open excursion closes; otherwise it runs until it either
+  exhausts the budget or makes no progress on a full pass over the critical set.
+  Returns the number of levels won.]
+
+  SideEffects []
+
+  SeeAlso     []
+
+***********************************************************************/
+int Sbl_ManDescendSweep( Sbl_Man_t * p, int nWindows, int fUntilRepaid )
+{
+    int i, iLut, nSpent = 0, LevelStart = p->LevelCur;
+    p->fRepaying = 1;
+    while ( nSpent < nWindows && !(fUntilRepaid && !p->fInExc) )
+    {
+        int fProgress = 0;
+        Sbl_ManCollectCritical( p );
+        Vec_IntForEachEntry( p->vCrit, iLut, i )
+        {
+            if ( nSpent++ >= nWindows )
+                break;
+            if ( Sbl_ManTestSat( p, iLut ) == 2 )   // the level dropped, so the critical set moved
+            {
+                fProgress = 1;
+                break;
+            }
+            if ( fUntilRepaid && !p->fInExc )
+                break;
+        }
+        if ( !fProgress )
+            break;
+    }
+    p->fRepaying = 0;
+    return LevelStart - p->LevelCur;
+}
+int Sbl_ManRepayExcursion( Sbl_Man_t * p )
+{
+    assert( p->fInExc );
+    Sbl_ManDescendSweep( p, p->nExcWindows, 1 );
+    if ( !p->fInExc )
+        return 1;
+    // the debt was not repaid inside the budget: undo every window of the excursion,
+    // including the LUT savings that were the reason for opening it
+    p->nExcLutsBack += p->ExcLuts0 - Sbl_ManLutCount( p->pGia );
+    Sbl_ManRollbackAll( p );
+    p->LevelCur = p->ExcLevel0;
+    p->fInExc   = 0;
+    p->nExcBack++;
+    return 0;
+}
 void Sbl_ManPrintRuntime( Sbl_Man_t * p )
 {
     printf( "Runtime breakdown:\n" );
@@ -1325,7 +1569,7 @@ void Sbl_ManPrintRuntime( Sbl_Man_t * p )
     ABC_PRTP( "Other ", p->timeOther,   p->timeTotal );
     ABC_PRTP( "ALL   ", p->timeTotal,   p->timeTotal );
 }
-void Gia_ManLutSat( Gia_Man_t * pGia, int LutSize, int nNumber, int nImproves, int nBTLimit, int DelayMax, int nEdges, int fDelay, int fLevelGuard, int fReverse, int fVerbose, int fVeryVerbose )
+void Gia_ManLutSat( Gia_Man_t * pGia, int LutSize, int nNumber, int nImproves, int nBTLimit, int DelayMax, int nEdges, int fDelay, int fLevelGuard, int nExcBudget, int nExcWindows, int fDescend, int fReverse, int fVerbose, int fVeryVerbose )
 {
     int iLut, nImproveCount = 0, LevelFinal = 0;
     Sbl_Man_t * p   = Sbl_ManAlloc( pGia, nNumber );
@@ -1335,6 +1579,9 @@ void Gia_ManLutSat( Gia_Man_t * pGia, int LutSize, int nNumber, int nImproves, i
     p->nEdges       = nEdges;       // the number of edges
     p->fDelay       = fDelay;       // delay mode
     p->fLevelGuard  = fLevelGuard;  // D6: level-guard mode
+    p->nExcBudget   = fLevelGuard ? nExcBudget : 0;   // D6b: excursion budget in LUT levels
+    p->nExcWindows  = nExcWindows;  // D6b: repayment windows per excursion
+    p->fDescend     = fLevelGuard ? fDescend : 0;     // D6b: critical-path descent sweep
     p->fReverse     = fReverse;     // reverse windowing
     p->fVerbose     = fVerbose | fVeryVerbose;
     p->fVeryVerbose = fVeryVerbose;
@@ -1343,22 +1590,34 @@ void Gia_ManLutSat( Gia_Man_t * pGia, int LutSize, int nNumber, int nImproves, i
     // determine delay limit
     if ( fDelay && pGia->vEdge1 && p->DelayMax == 0 )
         p->DelayMax = Gia_ManEvalEdgeDelay( pGia );
+    // iterate through the internal nodes
+    Gia_ManComputeOneWinStart( pGia, nNumber, fReverse );
     // D6: freeze the bound the guard will never let the level rise above
     if ( fLevelGuard )
     {
         p->LevelGuard = DelayMax ? DelayMax : Sbl_ManLevelGlobal( pGia );
+        p->LevelCur   = Sbl_ManLevelGlobal( pGia );
         if ( p->fVerbose )
-        printf( "Level guard: bound is %d LUT levels; no window may raise it.\n", p->LevelGuard );
+        printf( "Level guard: bound is %d LUT levels; excursion budget %d level(s), %d repayment window(s).\n",
+            p->LevelGuard, p->nExcBudget, p->nExcWindows );
     }
-    // iterate through the internal nodes
-    Gia_ManComputeOneWinStart( pGia, nNumber, fReverse );
+    if ( p->fDescend )
+        // D6b: spend the whole invocation on lowering the level along the critical path
+        Sbl_ManDescendSweep( p, p->nExcWindows, 0 );
+    else
     Gia_ManForEachLut2( pGia, iLut )
     {
         if ( Sbl_ManTestSat( p, iLut ) != 2 )
             continue;
+        // D6b: a window that took the level above the bound has opened an excursion; it
+        // must be repaid now, before the sweep moves on, or undone in full
+        if ( p->fInExc )
+            Sbl_ManRepayExcursion( p );
         if ( ++nImproveCount == nImproves )
             break;
     }
+    if ( p->fInExc )    // the sweep ended mid-excursion (nImproves cut it short)
+        Sbl_ManRepayExcursion( p );
     if ( fLevelGuard )
         LevelFinal = Sbl_ManLevelGlobal( pGia );
     Gia_ManComputeOneWin( pGia, -1, NULL, NULL, NULL, NULL );
@@ -1368,6 +1627,9 @@ void Gia_ManLutSat( Gia_Man_t * pGia, int LutSize, int nNumber, int nImproves, i
     if ( p->fVerbose && fLevelGuard )
     printf( "Level guard: rejected = %d. rolled back = %d. equal-size level gains = %d. final level = %d.\n",
         p->nGuardRejs, p->nGuardRolls, p->nGuardDeeps, LevelFinal );
+    if ( p->fVerbose && fLevelGuard && (p->nExcBudget || p->fDescend) )
+    printf( "Excursion: opened = %d. repaid = %d (%d LUTs kept). rolled back = %d (%d LUTs handed back). level-lowering windows = %d.\n",
+        p->nExcOpen, p->nExcPaid, p->nExcLutsKept, p->nExcBack, p->nExcLutsBack, p->nDescWins );
     if ( p->fVerbose )
     Sbl_ManPrintRuntime( p );
     Sbl_ManStop( p );
