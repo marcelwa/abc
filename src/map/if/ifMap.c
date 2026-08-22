@@ -70,6 +70,56 @@ static FILE * If_CutSelStatsFile()
 }
 
 /* ------------------------------------------------------------------------- *
+ * Eviction attribution (agentic-synthesis, BACKLOG P1b).                      *
+ *                                                                            *
+ * The supply measurement (BACKLOG P1) established that pass 1 generates many  *
+ * decomposable cuts per node and that on 14-66% of those nodes not one        *
+ * survives the bounded priority list.  It did not establish WHAT discards     *
+ * them: the attribution to the sharing-blind leaf-count key was inference     *
+ * from reading the comparator, not measurement.                               *
+ *                                                                            *
+ * IF_EVICT_STATS names a CSV file.  For every (pass, node) at which the       *
+ * generator produced at least one feasible decomposable cut, one record is    *
+ * written giving, for the BEST such cut under the pass's own ranking:         *
+ *                                                                            *
+ *   key_rank0   the first comparison key on which it loses to the cut the     *
+ *               mapper actually keeps (ppCuts[0]) -- the operative loss,      *
+ *               because only ppCuts[0] survives the pass;                     *
+ *   key_marg    the first key on which it loses to the WORST cut still in the *
+ *               list -- the loss the P1 headline number counts;               *
+ *   cf_*        whether it would have won each of those comparisons under the *
+ *               noleaf / perlut / discount ranking rules;                     *
+ *   arearatio   its area flow over ppCuts[0]'s, which is the quantity from    *
+ *               which the discount rule's tau has to be chosen.               *
+ *                                                                            *
+ * Every comparison is made by If_ManSortCompareKeys -- the same function the  *
+ * live sort calls -- so the attribution cannot drift from the ranking it is   *
+ * attributing to.  Inert unless the variable is set.                          *
+ * ------------------------------------------------------------------------- */
+static FILE * If_EvictStatsFile()
+{
+    static FILE * pFile = NULL;
+    static int State = -1;
+    if ( State < 0 )
+    {
+        const char * pName = getenv( "IF_EVICT_STATS" );
+        if ( pName != NULL && pName[0] != '\0' )
+        {
+            pFile = fopen( pName, "a" );
+            State = (pFile != NULL);
+            if ( State )
+                fprintf( pFile, "#pass,mode,sortmode,objid,ncuts,nwide,nwidefail,nwidefilt,nwidert,"
+                                "nwidebad,nwideset,keepwide,keepcost,keepleaves,bestcost,bestleaves,"
+                                "key_rank0,key_marg,cf_noleaf_r0,cf_perlut_r0,cf_disc_r0,"
+                                "cf_noleaf_m,cf_perlut_m,cf_disc_m,arearatio_r0,delaygap_r0\n" );
+        }
+        else
+            State = 0;
+    }
+    return State == 1 ? pFile : NULL;
+}
+
+/* ------------------------------------------------------------------------- *
  * Multi-exposure decomposition mapping (agentic-synthesis, BACKLOG P1).       *
  *                                                                            *
  * ABC's cut generator emits cuts wider than the decomposition LUT size -- the *
@@ -387,6 +437,11 @@ void If_ObjPerformMappingAnd( If_Man_t * p, If_Obj_t * pObj, int Mode, int fPrep
     static float    CutSelDelay[IF_CUTSEL_MAX_SEEN];
     static int      CutSelLeaves[IF_CUTSEL_MAX_SEEN];
     int nCutSelSeen = 0;
+    /* eviction attribution (BACKLOG P1b): the ranking keys of every feasible decomposable
+     * cut this node generated, recorded before the priority list has a chance to drop it */
+    FILE * pEvictFile = p->pPars->fUserLutDec ? If_EvictStatsFile() : NULL;
+    static If_SortKey_t EvWide[IF_CUTSEL_MAX_SEEN];
+    int nEvWide = 0, nEvFail = 0, nEvFilt = 0, nEvRT = 0, nEvBad = 0;
     assert( !If_ObjIsAnd(pObj->pFanin0) || pObj->pFanin0->pCutSet->nCuts > 0 );
     assert( !If_ObjIsAnd(pObj->pFanin1) || pObj->pFanin1->pCutSet->nCuts > 0 );
 
@@ -573,7 +628,10 @@ IfMapBestCutDone:
         p->nCutsTotal++;
         // check if this cut is contained in any of the available cuts
         if ( !p->pPars->fSkipCutFilter && If_CutFilter( pCutSet, pCut, fSave0 ) )
+        {
+            if ( pEvictFile && (int)pCut->nLeaves > p->pPars->nLutDecSize ) nEvFilt++;
             continue;
+        }
         // check if the cut is a special AND-gate cut
         pCut->fAndCut = fUseAndCut && pCut->nLeaves == 2 && pCut->pLeaves[0] == pObj->pFanin0->Id && pCut->pLeaves[1] == pObj->pFanin1->Id;
         //assert( pCut->nLeaves != 2 || pCut->pLeaves[0] < pCut->pLeaves[1] );
@@ -594,7 +652,10 @@ IfMapBestCutDone:
             if ( p->pPars->fVerbose )
                 p->timeCache[4] += Abc_Clock() - clk;
             if ( !p->pPars->fSkipCutFilter && fChange && If_CutFilter( pCutSet, pCut, fSave0 ) )
+            {
+                if ( pEvictFile && (int)pCut->nLeaves > p->pPars->nLutDecSize ) nEvFilt++;
                 continue;
+            }
             if ( p->pPars->fLut6Filter && pCut->nLeaves == 6 && !If_CutCheckTruth6(p, pCut) )
                 continue;
             if ( p->pPars->fUseDsd )
@@ -806,9 +867,15 @@ IfMapCutEvalDone:
         else 
             pCut->Delay = If_CutDelay( p, pObj, pCut );
         if ( pCut->Delay == -1 )
+        {
+            if ( pEvictFile && (int)pCut->nLeaves > p->pPars->nLutDecSize ) nEvBad++;
             continue;
+        }
         if ( Mode && pCut->Delay > pObj->Required + p->fEpsilon && pCutSet->nCuts > 0 )
+        {
+            if ( pEvictFile && (int)pCut->nLeaves > p->pPars->nLutDecSize ) nEvRT++;
             continue;
+        }
         // compute area of the cut (this area may depend on the application specific cost)
         pCut->Area = (Mode == 2)? If_CutAreaDerefed( p, pCut ) : If_CutAreaFlow( p, pCut );
         if ( p->pPars->fEdge )
@@ -822,6 +889,13 @@ IfMapCutEvalDone:
             CutSelDelay[nCutSelSeen] = pCut->Delay;
             CutSelLeaves[nCutSelSeen] = pCut->nLeaves;
             nCutSelSeen++;
+        }
+        if ( pEvictFile && (int)pCut->nLeaves > p->pPars->nLutDecSize )
+        {
+            if ( pCut->fUseless || pCut->Cost >= IF_COST_MAX )
+                nEvFail++;
+            else if ( nEvWide < IF_CUTSEL_MAX_SEEN )
+                If_CutSortKeyFill( p, pCut, &EvWide[nEvWide++] );
         }
         /* Fill this node's decomposition reserve (BACKLOG P1).  Deliberately BEFORE
          * If_CutSort: the reserve must see every decomposable cut the generator produced,
@@ -887,6 +961,41 @@ IfMapCutEvalDone:
             pKeep->Cost, pKeep->Area, pCutSet->nCuts, nCutSelSeen,
             MinAny, DelayMinAny, MinFree, LeavesMinFree,
             nWide, nWideFail, nWideRT, nWideSet, MinWide, MaxWide, pObj->Required );
+    }
+    /* eviction attribution (BACKLOG P1b) -- see If_EvictStatsFile above */
+    if ( pEvictFile && nEvWide > 0 && pCutSet->nCuts > 0 && !p->pPars->fPower
+         && ( p->SortMode == 0 || p->SortMode == 1 ) )
+    {
+        If_SortKey_t KeyBest, KeyRank0, KeyMarg;
+        int s, iBest = 0, nWideSet = 0, Dec, KeyR0 = -1, KeyM = -1;
+        int cf0[3], cfM[3], v;
+        float Ratio0, DelayGap0;
+        If_Cut_t * pKeep0 = pCutSet->ppCuts[0];
+        for ( s = 1; s < nEvWide; s++ )
+            if ( If_ManSortCompareKeys( p, &EvWide[s], &EvWide[iBest], IF_DECSORT_CUR, NULL ) < 0 )
+                iBest = s;
+        KeyBest = EvWide[iBest];
+        for ( s = 0; s < pCutSet->nCuts; s++ )
+            if ( (int)pCutSet->ppCuts[s]->nLeaves > p->pPars->nLutDecSize
+                 && !pCutSet->ppCuts[s]->fUseless && pCutSet->ppCuts[s]->Cost < IF_COST_MAX )
+                nWideSet++;
+        If_CutSortKeyFill( p, pKeep0, &KeyRank0 );
+        If_CutSortKeyFill( p, pCutSet->ppCuts[pCutSet->nCuts-1], &KeyMarg );
+        if ( If_ManSortCompareKeys( p, &KeyBest, &KeyRank0, IF_DECSORT_CUR, &Dec ) > 0 ) KeyR0 = Dec;
+        if ( If_ManSortCompareKeys( p, &KeyBest, &KeyMarg,  IF_DECSORT_CUR, &Dec ) > 0 ) KeyM  = Dec;
+        for ( v = 0; v < 3; v++ )
+        {
+            int Var = (v == 0) ? IF_DECSORT_NOLEAF : ((v == 1) ? IF_DECSORT_PERLUT : IF_DECSORT_DISCOUNT);
+            cf0[v] = If_ManSortCompareKeys( p, &KeyBest, &KeyRank0, Var, NULL ) <= 0;
+            cfM[v] = If_ManSortCompareKeys( p, &KeyBest, &KeyMarg,  Var, NULL ) <= 0;
+        }
+        Ratio0    = ( KeyRank0.Area > (float)1e-6 ) ? KeyBest.Area / KeyRank0.Area : (float)0.0;
+        DelayGap0 = KeyBest.Delay - KeyRank0.Delay;
+        fprintf( pEvictFile, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%u,%d,%u,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.5f,%.2f\n",
+            If_CutSelPass, Mode, p->SortMode, pObj->Id, pCutSet->nCuts,
+            nEvWide, nEvFail, nEvFilt, nEvRT, nEvBad, nWideSet,
+            (int)KeyRank0.fDec, KeyRank0.Cost, KeyRank0.nLeaves, KeyBest.Cost, KeyBest.nLeaves,
+            KeyR0, KeyM, cf0[0], cf0[1], cf0[2], cfM[0], cfM[1], cfM[2], Ratio0, DelayGap0 );
     }
     // update the best cut
     if ( !fPreprocess || pCutSet->ppCuts[0]->Delay <= pObj->Required + p->fEpsilon )

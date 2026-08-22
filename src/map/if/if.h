@@ -560,6 +560,43 @@ extern int             If_ManPerformMapping( If_Man_t * p );
 extern int             If_ManPerformMappingComb( If_Man_t * p );
 extern void            If_ManComputeSwitching( If_Man_t * p );
 /*=== ifCut.c ============================================================*/
+/* Decomposition-aware cut ranking (agentic-synthesis, BACKLOG P1b).  The priority list's
+ * comparison keys are exported as a plain scalar record so that (a) the ranking rule is
+ * written once and (b) the eviction instrumentation in ifMap.c can replay the SAME
+ * comparison on cuts that have already been overwritten, and on counterfactual variants
+ * of the rule, without a second implementation that could drift from this one. */
+typedef struct If_SortKey_t_ If_SortKey_t;
+struct If_SortKey_t_
+{
+    float          Delay;
+    float          Area;
+    float          Edge;
+    float          Power;
+    unsigned       Cost;      /* ACD LUT cost of the cut (1 for a plain k-LUT) */
+    int            nLeaves;
+    int            fUseless;
+    int            fDec;      /* wider than nLutDecSize and successfully decomposed */
+};
+/* Ranking variants.  IF_DECSORT_CUR is whatever IF_DEC_SORT selects; the others are named
+ * explicitly so the instrumentation can ask counterfactual questions of the same code. */
+#define IF_DECSORT_CUR      (-1)
+#define IF_DECSORT_STOCK    0
+#define IF_DECSORT_NOLEAF   1
+#define IF_DECSORT_PERLUT   2
+#define IF_DECSORT_DISCOUNT 3
+/* Decisive-key codes returned through pDecisive. */
+#define IF_SORTKEY_DELAY    0
+#define IF_SORTKEY_LEAVES   1
+#define IF_SORTKEY_AREA     2
+#define IF_SORTKEY_EDGE     3
+#define IF_SORTKEY_POWER    4
+#define IF_SORTKEY_USELESS  5
+#define IF_SORTKEY_NONE     6
+extern void            If_CutSortKeyFill( If_Man_t * p, If_Cut_t * pCut, If_SortKey_t * pKey );
+extern int             If_ManSortCompareKeys( If_Man_t * p, If_SortKey_t * pK0, If_SortKey_t * pK1, int Variant, int * pDecisive );
+extern int             If_DecSortMode();
+extern int             If_DecSortVariant();
+extern float           If_DecSortTau();
 extern int             If_CutVerifyCuts( If_Set_t * pCutSet, int fOrdered );
 extern int             If_CutFilter( If_Set_t * pCutSet, If_Cut_t * pCut, int fSaveCut0 );
 extern void            If_CutSort( If_Man_t * p, If_Set_t * pCutSet, If_Cut_t * pCut );

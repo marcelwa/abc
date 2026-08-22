@@ -521,6 +521,159 @@ static inline int If_SortAreaFirst()
     return Cached;
 }
 
+/* ------------------------------------------------------------------------- *
+ * Decomposition-aware cut ranking (agentic-synthesis, BACKLOG P1b).           *
+ *                                                                            *
+ * The bounded priority list keeps the C best cuts of a node under a total     *
+ * order whose keys are all computed PER CUT.  A cut that carries an           *
+ * Ashenhurst-Curtis decomposition is wide by construction and costs more than *
+ * one LUT, so it is charged by the leaf-count key structurally and by the     *
+ * area-flow key numerically.  IF_DEC_SORT selects the ranking rule:           *
+ *                                                                            *
+ *   0  stock     ABC's order, unchanged.  This is the control and it is       *
+ *                reproduced BIT-FOR-BIT: with IF_DEC_SORT unset every         *
+ *                comparison below reduces to the original sequence of tests.  *
+ *   1  perlut    the leaf-count key becomes leaves PER LUT, nLeaves/cost, so  *
+ *                width that pays for itself inside a decomposition is no      *
+ *                longer charged as width.                                     *
+ *   2  noleaf    the leaf-count key is skipped whenever either cut is a       *
+ *                decomposition -- a targeted IF_SORT_AREA_FIRST that leaves   *
+ *                the relative order of ordinary cuts alone.                   *
+ *   3  quota     the order is untouched; If_CutSort instead reserves the last *
+ *                slot of a full list for the best decomposable cut.  Isolates *
+ *                "survives the list" from "is ranked first".                  *
+ *   4  discount  the area key of a decomposition is divided by 1+tau          *
+ *                (IF_DEC_SORT_TAU, default 0.05).  A scalar reweighting, so   *
+ *                the relation remains a total order.                          *
+ * ------------------------------------------------------------------------- */
+int If_DecSortMode()
+{
+    static int Cached = -1;
+    if ( Cached < 0 )
+    {
+        const char * pName = getenv( "IF_DEC_SORT" );
+        Cached = ( pName != NULL && pName[0] != '\0' ) ? atoi(pName) : 0;
+        if ( Cached < 0 ) Cached = 0;
+    }
+    return Cached;
+}
+int If_DecSortVariant()
+{
+    switch ( If_DecSortMode() )
+    {
+        case 1:  return IF_DECSORT_PERLUT;
+        case 2:  return IF_DECSORT_NOLEAF;
+        case 4:  return IF_DECSORT_DISCOUNT;
+        default: return IF_DECSORT_STOCK;   /* 0 = off, 3 = quota (order untouched) */
+    }
+}
+float If_DecSortTau()
+{
+    static int Read = 0;
+    static float Cached = (float)0.05;
+    if ( !Read )
+    {
+        const char * pName = getenv( "IF_DEC_SORT_TAU" );
+        if ( pName != NULL && pName[0] != '\0' )
+            Cached = (float)atof(pName);
+        Read = 1;
+    }
+    return Cached;
+}
+
+void If_CutSortKeyFill( If_Man_t * p, If_Cut_t * pCut, If_SortKey_t * pKey )
+{
+    pKey->Delay    = pCut->Delay;
+    pKey->Area     = pCut->Area;
+    pKey->Edge     = pCut->Edge;
+    pKey->Power    = pCut->Power;
+    pKey->Cost     = pCut->Cost;
+    pKey->nLeaves  = (int)pCut->nLeaves;
+    pKey->fUseless = (int)pCut->fUseless;
+    pKey->fDec     = ( p->pPars->fUserLutDec && (int)pCut->nLeaves > p->pPars->nLutDecSize
+                       && !pCut->fUseless && pCut->Cost < IF_COST_MAX );
+}
+
+/* The area key as the ranking sees it: identical to the stored area flow except under the
+ * discount variant, where a decomposition is credited tau of its own area. */
+static inline float If_SortKeyArea( If_SortKey_t * pK, int Variant )
+{
+    if ( Variant == IF_DECSORT_DISCOUNT && pK->fDec )
+        return pK->Area / ( (float)1.0 + If_DecSortTau() );
+    return pK->Area;
+}
+
+/* The leaf-count key.  Returns -1/0/1 for (k0 better, tie, k1 better), or 2 for "this key
+ * does not discriminate here" under the noleaf variant. */
+static inline int If_SortKeyLeafCmp( If_SortKey_t * pK0, If_SortKey_t * pK1, int Variant )
+{
+    if ( Variant == IF_DECSORT_NOLEAF && ( pK0->fDec || pK1->fDec ) )
+        return 2;
+    if ( Variant == IF_DECSORT_PERLUT )
+    {
+        /* nLeaves/cost compared by cross-multiplication; cost 0 (a constant or a single
+         * variable) is read as 1 so those cuts keep their stock ranking. */
+        unsigned c0 = pK0->Cost ? pK0->Cost : 1, c1 = pK1->Cost ? pK1->Cost : 1;
+        long long v0 = (long long)pK0->nLeaves * (long long)c1;
+        long long v1 = (long long)pK1->nLeaves * (long long)c0;
+        if ( v0 < v1 ) return -1;
+        if ( v0 > v1 ) return 1;
+        return 0;
+    }
+    if ( pK0->nLeaves < pK1->nLeaves ) return -1;
+    if ( pK0->nLeaves > pK1->nLeaves ) return 1;
+    return 0;
+}
+
+int If_ManSortCompareKeys( If_Man_t * p, If_SortKey_t * pK0, If_SortKey_t * pK1, int Variant, int * pDecisive )
+{
+    float A0, A1;
+    int c;
+    if ( Variant == IF_DECSORT_CUR )
+        Variant = If_DecSortVariant();
+    if ( pDecisive ) *pDecisive = IF_SORTKEY_NONE;
+    if ( p->SortMode == 1 ) /* area */
+    {
+        A0 = If_SortKeyArea( pK0, Variant );
+        A1 = If_SortKeyArea( pK1, Variant );
+        if ( A0 < A1 - p->fEpsilon ) { if (pDecisive) *pDecisive = IF_SORTKEY_AREA; return -1; }
+        if ( A0 > A1 + p->fEpsilon ) { if (pDecisive) *pDecisive = IF_SORTKEY_AREA; return 1; }
+        if ( pK0->Edge < pK1->Edge - p->fEpsilon ) { if (pDecisive) *pDecisive = IF_SORTKEY_EDGE; return -1; }
+        if ( pK0->Edge > pK1->Edge + p->fEpsilon ) { if (pDecisive) *pDecisive = IF_SORTKEY_EDGE; return 1; }
+        if ( pK0->Power < pK1->Power - p->fEpsilon ) { if (pDecisive) *pDecisive = IF_SORTKEY_POWER; return -1; }
+        if ( pK0->Power > pK1->Power + p->fEpsilon ) { if (pDecisive) *pDecisive = IF_SORTKEY_POWER; return 1; }
+        c = If_SortKeyLeafCmp( pK0, pK1, Variant );
+        if ( c == -1 || c == 1 ) { if (pDecisive) *pDecisive = IF_SORTKEY_LEAVES; return c; }
+        if ( pK0->fUseless < pK1->fUseless ) { if (pDecisive) *pDecisive = IF_SORTKEY_USELESS; return -1; }
+        if ( pK0->fUseless > pK1->fUseless ) { if (pDecisive) *pDecisive = IF_SORTKEY_USELESS; return 1; }
+        return 0;
+    }
+    assert( p->SortMode == 0 ); /* delay */
+    if ( pK0->Delay < pK1->Delay - p->fEpsilon ) { if (pDecisive) *pDecisive = IF_SORTKEY_DELAY; return -1; }
+    if ( pK0->Delay > pK1->Delay + p->fEpsilon ) { if (pDecisive) *pDecisive = IF_SORTKEY_DELAY; return 1; }
+    if ( !If_SortAreaFirst() )
+    {
+        c = If_SortKeyLeafCmp( pK0, pK1, Variant );
+        if ( c == -1 || c == 1 ) { if (pDecisive) *pDecisive = IF_SORTKEY_LEAVES; return c; }
+    }
+    A0 = If_SortKeyArea( pK0, Variant );
+    A1 = If_SortKeyArea( pK1, Variant );
+    if ( A0 < A1 - p->fEpsilon ) { if (pDecisive) *pDecisive = IF_SORTKEY_AREA; return -1; }
+    if ( A0 > A1 + p->fEpsilon ) { if (pDecisive) *pDecisive = IF_SORTKEY_AREA; return 1; }
+    if ( If_SortAreaFirst() )
+    {
+        c = If_SortKeyLeafCmp( pK0, pK1, Variant );
+        if ( c == -1 || c == 1 ) { if (pDecisive) *pDecisive = IF_SORTKEY_LEAVES; return c; }
+    }
+    if ( pK0->Edge < pK1->Edge - p->fEpsilon ) { if (pDecisive) *pDecisive = IF_SORTKEY_EDGE; return -1; }
+    if ( pK0->Edge > pK1->Edge + p->fEpsilon ) { if (pDecisive) *pDecisive = IF_SORTKEY_EDGE; return 1; }
+    if ( pK0->Power < pK1->Power - p->fEpsilon ) { if (pDecisive) *pDecisive = IF_SORTKEY_POWER; return -1; }
+    if ( pK0->Power > pK1->Power + p->fEpsilon ) { if (pDecisive) *pDecisive = IF_SORTKEY_POWER; return 1; }
+    if ( pK0->fUseless < pK1->fUseless ) { if (pDecisive) *pDecisive = IF_SORTKEY_USELESS; return -1; }
+    if ( pK0->fUseless > pK1->fUseless ) { if (pDecisive) *pDecisive = IF_SORTKEY_USELESS; return 1; }
+    return 0;
+}
+
 static inline int If_ManSortCompare( If_Man_t * p, If_Cut_t * pC0, If_Cut_t * pC1 )
 {
     if ( p->pPars->fPower )
@@ -604,71 +757,17 @@ static inline int If_ManSortCompare( If_Man_t * p, If_Cut_t * pC0, If_Cut_t * pC
     } 
     else  // regular
     {
-        if ( p->SortMode == 1 ) // area
+        /* Sort modes 0 and 1 are the priority list's live ranking, and both are expressed
+         * once, on scalar keys, so that the eviction instrumentation in ifMap.c can replay
+         * exactly this comparison on cuts it recorded and on counterfactual rules.  With
+         * IF_DEC_SORT unset the key comparison reduces test-for-test to ABC's original
+         * sequence, which is what makes the mechanism-off arm matched by construction. */
+        if ( p->SortMode == 0 || p->SortMode == 1 )
         {
-            if ( pC0->Area < pC1->Area - p->fEpsilon )
-                return -1;
-            if ( pC0->Area > pC1->Area + p->fEpsilon )
-                return 1;
-            if ( pC0->Edge < pC1->Edge - p->fEpsilon )
-                return -1;
-            if ( pC0->Edge > pC1->Edge + p->fEpsilon )
-                return 1;
-            if ( pC0->Power < pC1->Power - p->fEpsilon )
-                return -1;
-            if ( pC0->Power > pC1->Power + p->fEpsilon )
-                return 1;
-//            if ( pC0->AveRefs > pC1->AveRefs )
-//                return -1;
-//            if ( pC0->AveRefs < pC1->AveRefs )
-//                return 1;
-            if ( pC0->nLeaves < pC1->nLeaves )
-                return -1;
-            if ( pC0->nLeaves > pC1->nLeaves )
-                return 1;
-            if ( pC0->fUseless < pC1->fUseless )
-                return -1;
-            if ( pC0->fUseless > pC1->fUseless )
-                return 1;
-            return 0;
-        }
-        if ( p->SortMode == 0 ) // delay
-        {
-            if ( pC0->Delay < pC1->Delay - p->fEpsilon )
-                return -1;
-            if ( pC0->Delay > pC1->Delay + p->fEpsilon )
-                return 1;
-            if ( !If_SortAreaFirst() )
-            {
-                if ( pC0->nLeaves < pC1->nLeaves )
-                    return -1;
-                if ( pC0->nLeaves > pC1->nLeaves )
-                    return 1;
-            }
-            if ( pC0->Area < pC1->Area - p->fEpsilon )
-                return -1;
-            if ( pC0->Area > pC1->Area + p->fEpsilon )
-                return 1;
-            if ( If_SortAreaFirst() )
-            {
-                if ( pC0->nLeaves < pC1->nLeaves )
-                    return -1;
-                if ( pC0->nLeaves > pC1->nLeaves )
-                    return 1;
-            }
-            if ( pC0->Edge < pC1->Edge - p->fEpsilon )
-                return -1;
-            if ( pC0->Edge > pC1->Edge + p->fEpsilon )
-                return 1;
-            if ( pC0->Power < pC1->Power - p->fEpsilon )
-                return -1;
-            if ( pC0->Power > pC1->Power + p->fEpsilon )
-                return 1;
-            if ( pC0->fUseless < pC1->fUseless )
-                return -1;
-            if ( pC0->fUseless > pC1->fUseless )
-                return 1;
-            return 0;
+            If_SortKey_t K0, K1;
+            If_CutSortKeyFill( p, pC0, &K0 );
+            If_CutSortKeyFill( p, pC1, &K1 );
+            return If_ManSortCompareKeys( p, &K0, &K1, IF_DECSORT_CUR, NULL );
         }
         assert( p->SortMode == 2 ); // delay old
         if ( pC0->Delay < pC1->Delay - p->fEpsilon )
@@ -789,6 +888,35 @@ void If_CutSort( If_Man_t * p, If_Set_t * pCutSet, If_Cut_t * pCut )
     {
         pCutSet->nCuts++;
         return;
+    }
+
+    /* Quota (IF_DEC_SORT=3, BACKLOG P1b).  A full list that holds no decomposable cut
+     * gives up its worst slot to the best decomposable cut on offer.  The total order is
+     * untouched, so the cut the mapper KEEPS (ppCuts[0]) can only change if the
+     * decomposable cut already wins on the stock order.  This arm therefore isolates
+     * "survives the bounded list" -- the quantity the P1 eviction headline counts -- from
+     * "is ranked first", which is the only rank the pass carries forward. */
+    if ( If_DecSortMode() == 3 && p->pPars->fUserLutDec
+         && pCutSet->nCuts == pCutSet->nCutsMax
+         && (int)pCut->nLeaves > p->pPars->nLutDecSize
+         && !pCut->fUseless && pCut->Cost < IF_COST_MAX
+         && If_ManSortCompare( p, pCutSet->ppCuts[pCutSet->nCuts-1], pCut ) <= 0 )
+    {
+        int fHasDec = 0;
+        for ( i = 0; i < pCutSet->nCuts; i++ )
+            if ( (int)pCutSet->ppCuts[i]->nLeaves > p->pPars->nLutDecSize
+                 && !pCutSet->ppCuts[i]->fUseless && pCutSet->ppCuts[i]->Cost < IF_COST_MAX )
+            {
+                fHasDec = 1;
+                break;
+            }
+        if ( !fHasDec )
+        {
+            If_Cut_t * pWorst = pCutSet->ppCuts[pCutSet->nCuts-1];
+            pCutSet->ppCuts[pCutSet->nCuts-1] = pCut;
+            pCutSet->ppCuts[pCutSet->nCuts]   = pWorst;
+            return;
+        }
     }
 
     if ( !pCut->fUseless && 
