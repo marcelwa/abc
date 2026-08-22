@@ -581,6 +581,14 @@ float If_DecSortTau()
     return Cached;
 }
 
+/* Is this cut a successful decomposition?  Used by both quota sites and by the key fill,
+ * so the three cannot disagree about what the mechanism is protecting. */
+static inline int If_CutIsDecomp( If_Man_t * p, If_Cut_t * pCut )
+{
+    return p->pPars->fUserLutDec && (int)pCut->nLeaves > p->pPars->nLutDecSize
+           && !pCut->fUseless && pCut->Cost < IF_COST_MAX;
+}
+
 void If_CutSortKeyFill( If_Man_t * p, If_Cut_t * pCut, If_SortKey_t * pKey )
 {
     pKey->Delay    = pCut->Delay;
@@ -896,16 +904,13 @@ void If_CutSort( If_Man_t * p, If_Set_t * pCutSet, If_Cut_t * pCut )
      * decomposable cut already wins on the stock order.  This arm therefore isolates
      * "survives the bounded list" -- the quantity the P1 eviction headline counts -- from
      * "is ranked first", which is the only rank the pass carries forward. */
-    if ( If_DecSortMode() == 3 && p->pPars->fUserLutDec
-         && pCutSet->nCuts == pCutSet->nCutsMax
-         && (int)pCut->nLeaves > p->pPars->nLutDecSize
-         && !pCut->fUseless && pCut->Cost < IF_COST_MAX
+    if ( ( If_DecSortMode() == 3 || If_DecSortMode() == 5 )
+         && pCutSet->nCuts == pCutSet->nCutsMax && If_CutIsDecomp( p, pCut )
          && If_ManSortCompare( p, pCutSet->ppCuts[pCutSet->nCuts-1], pCut ) <= 0 )
     {
         int fHasDec = 0;
         for ( i = 0; i < pCutSet->nCuts; i++ )
-            if ( (int)pCutSet->ppCuts[i]->nLeaves > p->pPars->nLutDecSize
-                 && !pCutSet->ppCuts[i]->fUseless && pCutSet->ppCuts[i]->Cost < IF_COST_MAX )
+            if ( If_CutIsDecomp( p, pCutSet->ppCuts[i] ) )
             {
                 fHasDec = 1;
                 break;
@@ -917,6 +922,40 @@ void If_CutSort( If_Man_t * p, If_Set_t * pCutSet, If_Cut_t * pCut )
             pCutSet->ppCuts[pCutSet->nCuts]   = pWorst;
             return;
         }
+    }
+
+    /* IF_DEC_SORT=5 -- STRICT quota.  Mode 3 only INSTALLS a decomposable cut in the worst
+     * slot; nothing then stops a later ordinary cut from displacing it, and the measurement
+     * says that is what happens: on `max` in area mode mode 3 reduces the count of nodes at
+     * which no decomposable cut survives from 1901 to 1892, not to 0.  Mode 5 additionally
+     * PROTECTS the occupant of the last slot: an ordinary cut is inserted into positions
+     * 0..C-2 and the cut it displaces is the worst ordinary one, so the reserved slot is
+     * never the casualty.  The list stays sorted, because the protected cut was already the
+     * worst of the list and every replacement in 0..C-2 is no worse than what it replaced. */
+    if ( If_DecSortMode() == 5 && pCutSet->nCuts == pCutSet->nCutsMax
+         && !If_CutIsDecomp( p, pCut )
+         && If_CutIsDecomp( p, pCutSet->ppCuts[pCutSet->nCuts-1] ) )
+    {
+        If_Cut_t * pTmp;
+        int last = pCutSet->nCuts - 1;
+        /* park the protected cut in the scratch slot and put the newcomer in its place, so
+         * that the ordinary insertion loop below operates on a list of length C-1 */
+        pTmp                       = pCutSet->ppCuts[last];
+        pCutSet->ppCuts[last]      = pCutSet->ppCuts[last+1];
+        pCutSet->ppCuts[last+1]    = pTmp;
+        for ( i = last-1; i >= 0; i-- )
+        {
+            if ( If_ManSortCompare( p, pCutSet->ppCuts[i], pCut ) <= 0 )
+                break;
+            pCutSet->ppCuts[i+1] = pCutSet->ppCuts[i];
+            pCutSet->ppCuts[i]   = pCut;
+        }
+        /* restore: the protected cut returns to the last live slot and whichever cut was
+         * pushed out of 0..C-2 becomes the scratch entry, i.e. is dropped */
+        pTmp                       = pCutSet->ppCuts[last];
+        pCutSet->ppCuts[last]      = pCutSet->ppCuts[last+1];
+        pCutSet->ppCuts[last+1]    = pTmp;
+        return;
     }
 
     if ( !pCut->fUseless && 
