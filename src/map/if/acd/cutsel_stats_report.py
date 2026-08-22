@@ -22,7 +22,9 @@ import sys
 from collections import defaultdict
 
 COLS = ("pass mode sortmode objid nrefs nleaves delay cost area ncuts nseen "
-        "mincost_any delay_mincost_any mincost_nopenalty nleaves_mincost_nopenalty").split()
+        "mincost_any delay_mincost_any mincost_nopenalty nleaves_mincost_nopenalty "
+        "nwide nwidefail nwidert nwideset mincost_wide maxcost_wide required").split()
+FLOATCOLS = ("delay", "area", "delay_mincost_any", "required")
 INF = 1 << 30
 
 
@@ -37,7 +39,7 @@ def load(path):
                 continue
             r = {}
             for name, val in zip(COLS, parts):
-                r[name] = float(val) if name in ("delay", "area", "delay_mincost_any") else int(val)
+                r[name] = float(val) if name in FLOATCOLS else int(val)
             rows.append(r)
     return rows
 

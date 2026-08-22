@@ -60,7 +60,8 @@ static FILE * If_CutSelStatsFile()
             State = (pFile != NULL);
             if ( State )
                 fprintf( pFile, "#pass,mode,sortmode,objid,nrefs,nleaves,delay,cost,area,ncuts,nseen,"
-                                "mincost_any,delay_mincost_any,mincost_nopenalty,nleaves_mincost_nopenalty\n" );
+                                "mincost_any,delay_mincost_any,mincost_nopenalty,nleaves_mincost_nopenalty,"
+                                "nwide,nwidefail,nwidert,nwideset,mincost_wide,maxcost_wide,required\n" );
         }
         else
             State = 0;
@@ -634,8 +635,31 @@ IfMapCutEvalDone:
         unsigned MinAny = IF_COST_MAX, MinFree = IF_COST_MAX;
         float DelayMinAny = 0;
         int LeavesMinFree = 0, s;
+        /* Supply side of the multi-exposure question (P1): how many DECOMPOSABLE cuts
+         * -- cuts wider than the decomposition LUT size, which is exactly the population
+         * that must go through ACD -- does the generator actually produce for this node
+         * in this pass?  nWide counts those ACD decomposed successfully; nWideFail those
+         * it rejected; nWideRT the subset of the successful ones that also meet the node's
+         * required time (the retention-eligible population, per the required-time-safety
+         * repair); nWideSet how many survived eviction into the priority list. */
+        int nWide = 0, nWideFail = 0, nWideRT = 0, nWideSet = 0;
+        unsigned MinWide = IF_COST_MAX, MaxWide = 0;
+        int nDecSize = p->pPars->nLutDecSize;
         for ( s = 0; s < nCutSelSeen; s++ )
         {
+            if ( CutSelLeaves[s] > nDecSize )
+            {
+                if ( CutSelCost[s] >= IF_COST_MAX )
+                    nWideFail++;
+                else
+                {
+                    nWide++;
+                    if ( CutSelCost[s] < MinWide ) MinWide = CutSelCost[s];
+                    if ( CutSelCost[s] > MaxWide ) MaxWide = CutSelCost[s];
+                    if ( CutSelDelay[s] <= pObj->Required + p->fEpsilon )
+                        nWideRT++;
+                }
+            }
             if ( CutSelLeaves[s] <= 1 || CutSelCost[s] >= IF_COST_MAX )
                 continue;
             if ( CutSelCost[s] < MinAny )
@@ -643,11 +667,15 @@ IfMapCutEvalDone:
             if ( CutSelDelay[s] <= pKeep->Delay + p->fEpsilon && CutSelCost[s] < MinFree )
                 MinFree = CutSelCost[s], LeavesMinFree = CutSelLeaves[s];
         }
-        fprintf( pCutSelFile, "%d,%d,%d,%d,%d,%d,%.1f,%u,%.3f,%d,%d,%u,%.1f,%u,%d\n",
+        for ( s = 0; s < pCutSet->nCuts; s++ )
+            if ( (int)pCutSet->ppCuts[s]->nLeaves > nDecSize && pCutSet->ppCuts[s]->Cost < IF_COST_MAX )
+                nWideSet++;
+        fprintf( pCutSelFile, "%d,%d,%d,%d,%d,%d,%.1f,%u,%.3f,%d,%d,%u,%.1f,%u,%d,%d,%d,%d,%d,%u,%u,%.1f\n",
             If_CutSelPass, Mode, p->SortMode, pObj->Id, pObj->nRefs,
             (int)pKeep->nLeaves, pKeep->Delay,
             pKeep->Cost, pKeep->Area, pCutSet->nCuts, nCutSelSeen,
-            MinAny, DelayMinAny, MinFree, LeavesMinFree );
+            MinAny, DelayMinAny, MinFree, LeavesMinFree,
+            nWide, nWideFail, nWideRT, nWideSet, MinWide, MaxWide, pObj->Required );
     }
     // update the best cut
     if ( !fPreprocess || pCutSet->ppCuts[0]->Delay <= pObj->Required + p->fEpsilon )
