@@ -86,6 +86,8 @@ int If_ManPerformMapping( If_Man_t * p )
     If_ManSetupCiCutSets( p );
     // allocate memory for other cutsets
     If_ManSetupSetAll( p, If_ManCrossCut(p) );
+    // multi-exposure decomposition reserve (BACKLOG P1); no-op unless IF_DEC_RESERVE is set
+    If_ManDecResAlloc( p );
     // derive reverse top order
     p->vObjsRev = If_ManReverseOrder( p );
     return If_ManPerformMappingComb( p );

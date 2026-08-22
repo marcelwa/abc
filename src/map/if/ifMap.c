@@ -69,6 +69,163 @@ static FILE * If_CutSelStatsFile()
     return State == 1 ? pFile : NULL;
 }
 
+/* ------------------------------------------------------------------------- *
+ * Multi-exposure decomposition mapping (agentic-synthesis, BACKLOG P1).       *
+ *                                                                            *
+ * ABC's cut generator emits cuts wider than the decomposition LUT size -- the *
+ * only cuts that reach the Ashenhurst-Curtis decomposer -- in mapping pass 1  *
+ * and nowhere else (see the guard in If_ObjPerformMappingAnd).  Within pass 1 *
+ * those cuts are then ranked against ordinary k-LUT cuts by a delay-first     *
+ * criterion and most of them are evicted from the bounded priority list.  The *
+ * decomposer is therefore consulted once per node, in the pass whose          *
+ * objective is delay and whose area estimate is the crudest of the schedule,  *
+ * and the five area-recovery passes that follow can only delete a             *
+ * decomposition, never improve one.                                           *
+ *                                                                            *
+ * The reserve is a bounded per-node store, filled at GENERATION time in pass  *
+ * 1 -- so decomposable cuts never compete with ordinary cuts for a priority   *
+ * slot -- and re-injected into the cut set of every later pass, where each    *
+ * retained cut is re-exposed to the decomposer and re-costed under that       *
+ * pass's own criterion.  Retention offers; the current pass's sort decides.   *
+ *                                                                            *
+ *   IF_DEC_RESERVE=r        r reserve slots per node (0 or unset: mechanism   *
+ *                           off, and the mapper is line-for-line the stock    *
+ *                           algorithm -- which is what makes the control arm  *
+ *                           matched by construction).                         *
+ *   IF_DEC_RESERVE_MODE=m   reserve ranking criterion:                        *
+ *                             0  ACD cost, then area flow, then leaf count    *
+ *                                (area-first: a criterion pass 1 does NOT     *
+ *                                apply first, which is the point)             *
+ *                             1  as 0, but at most one cut per leaf set       *
+ *                                (diverse reserve)                            *
+ *                             2  arrival time, then ACD cost (delay-first:    *
+ *                                the mechanism-internal control -- pass 1     *
+ *                                already ranks this way, so the reserve       *
+ *                                mostly re-offers what pass 1 kept)           *
+ *   IF_DEC_RESERVE_STATS=1  print reserve statistics at the end of mapping.   *
+ * ------------------------------------------------------------------------- */
+static int If_DecReserveNum()
+{
+    static int Cached = -1;
+    if ( Cached < 0 )
+    {
+        const char * pName = getenv( "IF_DEC_RESERVE" );
+        Cached = ( pName != NULL && pName[0] != '\0' ) ? atoi(pName) : 0;
+        if ( Cached < 0 ) Cached = 0;
+        if ( Cached > 64 ) Cached = 64;
+    }
+    return Cached;
+}
+static int If_DecReserveMode()
+{
+    static int Cached = -1;
+    if ( Cached < 0 )
+    {
+        const char * pName = getenv( "IF_DEC_RESERVE_MODE" );
+        Cached = ( pName != NULL && pName[0] != '\0' ) ? atoi(pName) : 0;
+    }
+    return Cached;
+}
+static int If_DecReserveStats()
+{
+    static int Cached = -1;
+    if ( Cached < 0 )
+    {
+        const char * pName = getenv( "IF_DEC_RESERVE_STATS" );
+        Cached = ( pName != NULL && pName[0] != '\0' && atoi(pName) != 0 );
+    }
+    return Cached;
+}
+
+static inline If_Cut_t * If_ObjDecResCut( If_Man_t * p, int Id, int i )
+{
+    return (If_Cut_t *)( p->pDecResMem + ((size_t)Id * p->nDecRes + i) * p->nCutBytes );
+}
+
+void If_ManDecResAlloc( If_Man_t * p )
+{
+    p->nDecRes     = If_DecReserveNum();
+    p->nDecResMode = If_DecReserveMode();
+    if ( p->nDecRes == 0 || !p->pPars->fUserLutDec )
+    {
+        p->nDecRes = 0;
+        return;
+    }
+    p->nDecResObjs = If_ManObjNum( p );
+    p->pDecResMem  = ABC_CALLOC( char, (size_t)p->nDecResObjs * p->nDecRes * p->nCutBytes );
+    p->pDecResNum  = ABC_CALLOC( unsigned char, p->nDecResObjs );
+}
+
+void If_ManDecResFree( If_Man_t * p )
+{
+    if ( If_DecReserveStats() && p->nDecRes > 0 )
+        Abc_Print( 1, "Decomposition reserve: slots/node %d  mode %d  offered %d  kept %d  "
+                      "re-injected %d  became-best %d\n",
+                   p->nDecRes, p->nDecResMode, p->nDecResOffer, p->nDecResKeep,
+                   p->nDecResInject, p->nDecResUsed );
+    ABC_FREE( p->pDecResMem );
+    ABC_FREE( p->pDecResNum );
+    p->pDecResMem = NULL;
+    p->pDecResNum = NULL;
+    p->nDecResObjs = 0;
+}
+
+/* Strict ordering on reserve candidates: 1 if pNew ranks ahead of pOld. */
+static int If_DecResBetter( If_Man_t * p, If_Cut_t * pNew, If_Cut_t * pOld )
+{
+    if ( p->nDecResMode == 2 )
+    {
+        if ( pNew->Delay < pOld->Delay - p->fEpsilon ) return 1;
+        if ( pNew->Delay > pOld->Delay + p->fEpsilon ) return 0;
+        if ( pNew->Cost != pOld->Cost )                return (int)( pNew->Cost < pOld->Cost );
+        return (int)( pNew->Area < pOld->Area - p->fEpsilon );
+    }
+    if ( pNew->Cost != pOld->Cost )                    return (int)( pNew->Cost < pOld->Cost );
+    if ( pNew->Area < pOld->Area - p->fEpsilon )       return 1;
+    if ( pNew->Area > pOld->Area + p->fEpsilon )       return 0;
+    return (int)( pNew->nLeaves < pOld->nLeaves );
+}
+
+/* Offer a freshly evaluated decomposable cut to the node's reserve, which is kept sorted
+ * best-first so that eviction is always of the last entry. */
+static void If_ObjDecResOffer( If_Man_t * p, If_Obj_t * pObj, If_Cut_t * pCut )
+{
+    int Id = pObj->Id, n, i, pos;
+    If_Cut_t * pSlot;
+    if ( Id >= p->nDecResObjs )
+        return;
+    p->nDecResOffer++;
+    n = (int)p->pDecResNum[Id];
+    if ( p->nDecResMode == 1 )
+    {
+        /* diverse reserve: at most one cut per leaf set */
+        for ( i = 0; i < n; i++ )
+        {
+            pSlot = If_ObjDecResCut( p, Id, i );
+            if ( pSlot->uSign != pCut->uSign || pSlot->nLeaves != pCut->nLeaves )
+                continue;
+            if ( memcmp( pSlot->pLeaves, pCut->pLeaves, sizeof(int) * pCut->nLeaves ) )
+                continue;
+            if ( If_DecResBetter( p, pCut, pSlot ) )
+                If_CutCopy( p, pSlot, pCut );
+            return;
+        }
+    }
+    if ( n == p->nDecRes && !If_DecResBetter( p, pCut, If_ObjDecResCut( p, Id, n - 1 ) ) )
+        return;
+    /* insertion sort into a list of at most nDecRes entries */
+    pos = ( n < p->nDecRes ) ? n : n - 1;
+    while ( pos > 0 && If_DecResBetter( p, pCut, If_ObjDecResCut( p, Id, pos - 1 ) ) )
+    {
+        If_CutCopy( p, If_ObjDecResCut( p, Id, pos ), If_ObjDecResCut( p, Id, pos - 1 ) );
+        pos--;
+    }
+    If_CutCopy( p, If_ObjDecResCut( p, Id, pos ), pCut );
+    if ( n < p->nDecRes )
+        p->pDecResNum[Id] = (unsigned char)( n + 1 );
+    p->nDecResKeep++;
+}
+
 /* Allow cuts wider than nLutDecSize to be generated in every mapping pass, not just the
  * first one.  See the use site in If_ObjPerformMappingAnd. */
 static int If_LutDecWideAll()
@@ -221,6 +378,9 @@ void If_ObjPerformMappingAnd( If_Man_t * p, If_Obj_t * pObj, int Mode, int fPrep
     int fSave0 = p->pPars->fDelayOpt || p->pPars->fDelayOptLut || p->pPars->fDsdBalance || p->pPars->fUserRecLib || p->pPars->fUserSesLib || p->pPars->fUserLutDec || p->pPars->fUserLut2D ||
         p->pPars->fUseDsdTune || p->pPars->fUseCofVars || p->pPars->fUseAndVars || p->pPars->fUse34Spec || p->pPars->pLutStruct || p->pPars->pFuncCell2 || p->pPars->fUseCheck1 || p->pPars->fUseCheck2 || p->pPars->fEnableCheck07;
     int fUseAndCut = (p->pPars->nAndDelay > 0) || (p->pPars->nAndArea > 0);
+    /* decomposition reserve: the incumbent's leaf set, so that a change of decomposition
+     * caused by re-exposure can be distinguished from merely carrying the incumbent */
+    int DecResPrev[IF_MAX_LUTSIZE], nDecResPrev = -1;
     /* cut-selection instrumentation: every cut evaluated for this node, before eviction */
     FILE * pCutSelFile = (p->pPars->fUserLutDec || p->pPars->fUserLut2D) ? If_CutSelStatsFile() : NULL;
     static unsigned CutSelCost[IF_CUTSEL_MAX_SEEN];
@@ -319,6 +479,48 @@ IfMapBestCutDone:
             CutSelDelay[nCutSelSeen] = pCut->Delay;
             CutSelLeaves[nCutSelSeen] = pCut->nLeaves;
             nCutSelSeen++;
+        }
+    }
+
+    /* Re-expose this node's retained decomposable cuts (BACKLOG P1).  Each is copied into
+     * the scratch slot, handed BACK to the Ashenhurst-Curtis decomposer under this pass's
+     * context (If_LutDecEval, not the incumbent's cheap If_LutDecReEval, so the cut is
+     * genuinely re-decomposed rather than merely re-timed), re-costed under this pass's
+     * area model, and then offered to the cut set through the ordinary sort.
+     *
+     * Retained cuts take exactly the same filters as generated ones.  The required-time
+     * test is the load-bearing one: an earlier retention experiment in this project
+     * (knowledge/latex/methods/08-cut-retention.tex, Prop. retention-depth-unsafe) let
+     * retained cuts bypass it, and most of the apparent gain was that bug. */
+    if ( p->nDecRes > 0 && !fFirst && pObj->Id < p->nDecResObjs && p->pDecResNum[pObj->Id] )
+    {
+        int r, nRes = (int)p->pDecResNum[pObj->Id];
+        nDecResPrev = (int)If_ObjCutBest(pObj)->nLeaves;
+        if ( nDecResPrev > IF_MAX_LUTSIZE )
+            nDecResPrev = -1;
+        else
+            memcpy( DecResPrev, If_ObjCutBest(pObj)->pLeaves, sizeof(int) * nDecResPrev );
+        for ( r = 0; r < nRes; r++ )
+        {
+            assert( pCutSet->nCuts <= pCutSet->nCutsMax );
+            pCut = pCutSet->ppCuts[pCutSet->nCuts];
+            If_CutCopy( p, pCut, If_ObjDecResCut( p, pObj->Id, r ) );
+            pCut->fUser = 1;
+            pCut->Delay = If_LutDecEval( p, pCut, pObj, Mode == 0, fFirst );
+            pCut->fUseless = pCut->Delay == ABC_INFINITY;
+            if ( pCut->fUseless || pCut->Cost >= IF_COST_MAX || pCut->Delay == -1 )
+                continue;
+            if ( Mode && pCut->Delay > pObj->Required + p->fEpsilon && pCutSet->nCuts > 0 )
+                continue;
+            if ( !p->pPars->fSkipCutFilter && If_CutFilter( pCutSet, pCut, fSave0 ) )
+                continue;
+            pCut->Area = (Mode == 2)? If_CutAreaDerefed( p, pCut ) : If_CutAreaFlow( p, pCut );
+            if ( p->pPars->fEdge )
+                pCut->Edge = (Mode == 2)? If_CutEdgeDerefed( p, pCut ) : If_CutEdgeFlow( p, pCut );
+            if ( p->pPars->fPower )
+                pCut->Power = (Mode == 2)? If_CutPowerDerefed( p, pCut, pObj ) : If_CutPowerFlow( p, pCut, pObj );
+            p->nDecResInject++;
+            If_CutSort( p, pCutSet, pCut );
         }
     }
 
@@ -621,6 +823,15 @@ IfMapCutEvalDone:
             CutSelLeaves[nCutSelSeen] = pCut->nLeaves;
             nCutSelSeen++;
         }
+        /* Fill this node's decomposition reserve (BACKLOG P1).  Deliberately BEFORE
+         * If_CutSort: the reserve must see every decomposable cut the generator produced,
+         * not the few that survive the bounded priority list, because the priority list is
+         * sorted by a delay-first criterion under which decomposable cuts lose to ordinary
+         * k-LUT cuts on most nodes.  Retaining "the top N of the previous round" instead
+         * would retain almost no decomposable cut at all. */
+        if ( p->nDecRes > 0 && fFirst && (int)pCut->nLeaves > p->pPars->nLutDecSize
+             && pCut->Cost < IF_COST_MAX && !pCut->fUseless )
+            If_ObjDecResOffer( p, pObj, pCut );
         // insert the cut into storage
         If_CutSort( p, pCutSet, pCut );
 //        If_CutTraverse( p, pObj, pCut );
@@ -680,6 +891,11 @@ IfMapCutEvalDone:
     // update the best cut
     if ( !fPreprocess || pCutSet->ppCuts[0]->Delay <= pObj->Required + p->fEpsilon )
     {
+        /* did re-exposure actually change this node's decomposition? */
+        if ( nDecResPrev >= 0 && (int)pCutSet->ppCuts[0]->nLeaves > p->pPars->nLutDecSize
+             && ( (int)pCutSet->ppCuts[0]->nLeaves != nDecResPrev
+                  || memcmp( pCutSet->ppCuts[0]->pLeaves, DecResPrev, sizeof(int) * nDecResPrev ) ) )
+            p->nDecResUsed++;
         If_CutCopy( p, If_ObjCutBest(pObj), pCutSet->ppCuts[0] );
         if ( p->pPars->fUserRecLib || p->pPars->fUserSesLib )
             assert(If_ObjCutBest(pObj)->Cost < IF_COST_MAX && If_ObjCutBest(pObj)->Delay < ABC_INFINITY);

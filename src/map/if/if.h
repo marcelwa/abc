@@ -266,6 +266,19 @@ struct If_Man_t_
     If_Set_t *         pMemCi;        // memory for CI cutsets
     If_Set_t *         pMemAnd;       // memory for AND cutsets
     If_Set_t *         pFreeList;     // the list of free cutsets
+    // multi-exposure decomposition reserve (agentic-synthesis, BACKLOG P1).  A bounded
+    // per-node store of DECOMPOSABLE cuts discovered in mapping pass 1, re-injected into
+    // the cut set of every later pass and re-exposed to the Ashenhurst-Curtis decomposer
+    // there.  Inert unless IF_DEC_RESERVE is set; see src/map/if/ifMap.c.
+    int                nDecRes;       // reserve slots per node (0 = mechanism off)
+    int                nDecResMode;   // reserve ranking criterion
+    char *             pDecResMem;    // nDecRes * nCutBytes per object
+    unsigned char *    pDecResNum;    // reserve cuts currently held, per object
+    int                nDecResObjs;   // objects the two arrays above are sized for
+    int                nDecResOffer;  // statistics: cuts offered to a reserve
+    int                nDecResKeep;   // statistics: cuts accepted into a reserve
+    int                nDecResInject; // statistics: cuts re-injected in later passes
+    int                nDecResUsed;   // statistics: injected cuts that became the best cut
     int                nSmallSupp;    // the small support
     int                nCutsTotal;
     int                nCutsUseless[32];
@@ -673,6 +686,8 @@ extern If_Box_t *      If_BoxStart( char * pName, int Id, int nPis, int nPos, in
 extern If_Man_t *      If_ManStart( If_Par_t * pPars );
 extern void            If_ManRestart( If_Man_t * p );
 extern void            If_ManStop( If_Man_t * p );
+extern void            If_ManDecResAlloc( If_Man_t * p );
+extern void            If_ManDecResFree( If_Man_t * p );
 extern If_Obj_t *      If_ManCreateCi( If_Man_t * p );
 extern If_Obj_t *      If_ManCreateCo( If_Man_t * p, If_Obj_t * pDriver );
 extern If_Obj_t *      If_ManCreateAnd( If_Man_t * p, If_Obj_t * pFan0, If_Obj_t * pFan1 );

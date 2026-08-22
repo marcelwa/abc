@@ -481,6 +481,7 @@ void If_ManStop( If_Man_t * p )
         Vec_WecFreeP( &p->vTtIsops[i] );
     for ( i = 6; i <= Abc_MaxInt(6,p->pPars->nLutSize); i++ )
         Vec_IntFreeP( &p->vTtOccurs[i] );
+    If_ManDecResFree( p );
     Mem_FixedStop( p->pMemObj, 0 );
     if ( p->vTtMem6 )
     {
