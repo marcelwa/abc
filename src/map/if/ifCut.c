@@ -608,6 +608,12 @@ static inline float If_SortKeyArea( If_SortKey_t * pK, int Variant )
 {
     if ( Variant == IF_DECSORT_DISCOUNT && pK->fDec )
         return pK->Area / ( (float)1.0 + If_DecSortTau() );
+    /* NOCOST: area flow is gamma_LUT(c) + sum of leaf flows, and for a decomposition
+     * gamma_LUT is the ACD LUT count rather than 1.  Subtracting (gamma - 1) prices the
+     * decomposition at one LUT and leaves the leaf-flow sum alone, which is exactly the
+     * split the eviction attribution needs. */
+    if ( Variant == IF_DECSORT_NOCOST && pK->fDec && pK->Cost > 1 )
+        return pK->Area - (float)( pK->Cost - 1 );
     return pK->Area;
 }
 

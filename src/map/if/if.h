@@ -584,6 +584,11 @@ struct If_SortKey_t_
 #define IF_DECSORT_NOLEAF   1
 #define IF_DECSORT_PERLUT   2
 #define IF_DECSORT_DISCOUNT 3
+/* Instrumentation-only variant: price the decomposition at ONE LUT, as every ordinary
+ * cut is priced.  Never selectable as a live ranking; it exists so that a loss on the
+ * area-flow key can be split into the part caused by the decomposer's multi-LUT cost
+ * and the part caused by the wider support's own area flow. */
+#define IF_DECSORT_NOCOST   4
 /* Decisive-key codes returned through pDecisive. */
 #define IF_SORTKEY_DELAY    0
 #define IF_SORTKEY_LEAVES   1

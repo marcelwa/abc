@@ -111,7 +111,8 @@ static FILE * If_EvictStatsFile()
                 fprintf( pFile, "#pass,mode,sortmode,objid,ncuts,nwide,nwidefail,nwidefilt,nwidert,"
                                 "nwidebad,nwideset,keepwide,keepcost,keepleaves,bestcost,bestleaves,"
                                 "key_rank0,key_marg,cf_noleaf_r0,cf_perlut_r0,cf_disc_r0,"
-                                "cf_noleaf_m,cf_perlut_m,cf_disc_m,arearatio_r0,delaygap_r0\n" );
+                                "cf_noleaf_m,cf_perlut_m,cf_disc_m,arearatio_r0,delaygap_r0,"
+                                "cf_nocost_r0,cf_nocost_m,keeparea,bestarea\n" );
         }
         else
             State = 0;
@@ -968,7 +969,7 @@ IfMapCutEvalDone:
     {
         If_SortKey_t KeyBest, KeyRank0, KeyMarg;
         int s, iBest = 0, nWideSet = 0, Dec, KeyR0 = -1, KeyM = -1;
-        int cf0[3], cfM[3], v;
+        int cf0[4], cfM[4], v;
         float Ratio0, DelayGap0;
         If_Cut_t * pKeep0 = pCutSet->ppCuts[0];
         for ( s = 1; s < nEvWide; s++ )
@@ -983,19 +984,21 @@ IfMapCutEvalDone:
         If_CutSortKeyFill( p, pCutSet->ppCuts[pCutSet->nCuts-1], &KeyMarg );
         if ( If_ManSortCompareKeys( p, &KeyBest, &KeyRank0, IF_DECSORT_CUR, &Dec ) > 0 ) KeyR0 = Dec;
         if ( If_ManSortCompareKeys( p, &KeyBest, &KeyMarg,  IF_DECSORT_CUR, &Dec ) > 0 ) KeyM  = Dec;
-        for ( v = 0; v < 3; v++ )
+        for ( v = 0; v < 4; v++ )
         {
-            int Var = (v == 0) ? IF_DECSORT_NOLEAF : ((v == 1) ? IF_DECSORT_PERLUT : IF_DECSORT_DISCOUNT);
+            int Var = (v == 0) ? IF_DECSORT_NOLEAF : ((v == 1) ? IF_DECSORT_PERLUT
+                     : ((v == 2) ? IF_DECSORT_DISCOUNT : IF_DECSORT_NOCOST));
             cf0[v] = If_ManSortCompareKeys( p, &KeyBest, &KeyRank0, Var, NULL ) <= 0;
             cfM[v] = If_ManSortCompareKeys( p, &KeyBest, &KeyMarg,  Var, NULL ) <= 0;
         }
         Ratio0    = ( KeyRank0.Area > (float)1e-6 ) ? KeyBest.Area / KeyRank0.Area : (float)0.0;
         DelayGap0 = KeyBest.Delay - KeyRank0.Delay;
-        fprintf( pEvictFile, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%u,%d,%u,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.5f,%.2f\n",
+        fprintf( pEvictFile, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%u,%d,%u,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.5f,%.2f,%d,%d,%.4f,%.4f\n",
             If_CutSelPass, Mode, p->SortMode, pObj->Id, pCutSet->nCuts,
             nEvWide, nEvFail, nEvFilt, nEvRT, nEvBad, nWideSet,
             (int)KeyRank0.fDec, KeyRank0.Cost, KeyRank0.nLeaves, KeyBest.Cost, KeyBest.nLeaves,
-            KeyR0, KeyM, cf0[0], cf0[1], cf0[2], cfM[0], cfM[1], cfM[2], Ratio0, DelayGap0 );
+            KeyR0, KeyM, cf0[0], cf0[1], cf0[2], cfM[0], cfM[1], cfM[2], Ratio0, DelayGap0,
+            cf0[3], cfM[3], KeyRank0.Area, KeyBest.Area );
     }
     // update the best cut
     if ( !fPreprocess || pCutSet->ppCuts[0]->Delay <= pObj->Required + p->fEpsilon )
