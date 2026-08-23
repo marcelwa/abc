@@ -596,7 +596,18 @@ int Lpk_Resynthesize( Abc_Ntk_t * pNtk, Lpk_Par_t * pPars )
     Abc_NtkSweep( pNtk, 0 );
 
     // get the number of inputs
-    if ( Abc_FrameReadLibLut() )
+    //
+    // NOTE (2026-08-24): ABC installs a 4-input LUT library at start-up
+    // (If_Init() in src/map/if/ifCom.c), so Abc_FrameReadLibLut() is NEVER null
+    // and the Abc_NtkGetFaninMax() branch below is dead unless the user calls
+    // `read_lut`.  Running `lutpack` on a 6-LUT netlist therefore packs into
+    // 4-LUTs by default, which makes the command close to inert: the cut filter
+    // Weight = MFFC / Lpk_LutNumLuts(nLeaves, K) is computed against K = 4, so a
+    // 10-leaf window is priced at 3 LUTs instead of 2 and almost nothing clears
+    // the bar.  `-K` makes the LUT size explicit.
+    if ( pPars->nLutSizeUser > 0 )
+        pPars->nLutSize = pPars->nLutSizeUser;
+    else if ( Abc_FrameReadLibLut() )
         pPars->nLutSize = ((If_LibLut_t *)Abc_FrameReadLibLut())->LutMax;
     else
         pPars->nLutSize = Abc_NtkGetFaninMax( pNtk );
@@ -684,7 +695,9 @@ int Lpk_Resynthesize( Abc_Ntk_t * pNtk, Lpk_Par_t * pPars )
                 continue;
             // resynthesize
             p->pObj = pObj;
-            if ( p->pPars->fOldAlgo )
+            if ( p->pPars->fUseAcd )
+                Lpk_ResynthesizeNodeAcd( p );
+            else if ( p->pPars->fOldAlgo )
                 Lpk_ResynthesizeNode( p );
             else
                 Lpk_ResynthesizeNodeNew( p );
@@ -730,6 +743,13 @@ int Lpk_Resynthesize( Abc_Ntk_t * pNtk, Lpk_Par_t * pPars )
         printf( "\n" );
         printf( "Nodes = %5d (%3d)  Cuts = %5d (%4d)  Changes = %5d  Iter = %2d  Benefit = %d.\n", 
             p->nNodesTotal, p->nNodesOver, p->nCutsTotal, p->nCutsUseful, p->nChanges, Iter, p->nBenefited );
+
+        if ( pPars->fUseAcd )
+        {
+            printf( "ACD: calls = %d  applied = %d  collapsed = %d  no-decomp = %d  too-wide = %d  no-gain = %d  level = %d  malformed = %d.\n",
+                p->nAcdCalls, p->nAcdOk, p->nAcdCollapse, p->nAcdFailed, p->nAcdTooWide, p->nAcdRejGain, p->nAcdRejLevel, p->nAcdBadStruct );
+            ABC_PRTP( "ACD   ", p->timeAcd, Abc_Clock() - clk );
+        }
 
         printf( "Non-DSD:" );
         for ( i = 3; i <= pPars->nVarsMax; i++ )

@@ -756,6 +756,7 @@ extern int             acd_evaluate( word * pTruth, unsigned nVars, int lutSize,
 extern int             acd_decompose( word * pTruth, unsigned nVars, int lutSize, unsigned *pdelay, unsigned char *decomposition );
 extern int             acd2_evaluate( word * pTruth, unsigned nVars, int lutSize, unsigned *pdelay, unsigned *cost, int try_no_late_arrival );
 extern int             acd2_decompose( word * pTruth, unsigned nVars, int lutSize, unsigned *pdelay, unsigned char *decomposition );
+extern int             acd_area_decompose( word * pTruth, unsigned nVars, int lutSize, unsigned *pNumLuts, unsigned char *decomposition );
 
 ABC_NAMESPACE_HEADER_END
 

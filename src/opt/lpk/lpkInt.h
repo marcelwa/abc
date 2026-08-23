@@ -102,6 +102,9 @@ struct Lpk_Man_t_
     Vec_Int_t *  vBddInv;
     unsigned     puSupps[32];           // the supports of the cofactors
     unsigned *   ppTruths[5][16];
+    // scratch for the ACD engine (nVarsMax <= 16 => 1024 64-bit words)
+    word         pAcdTt[1024];
+    word         pAcdTt2[1024];
     // variable sets
     Vec_Int_t *  vSets[8];
     Kit_DsdMan_t* pDsdMan;
@@ -121,6 +124,15 @@ struct Lpk_Man_t_
     int          nTotalNodes2;
     // counter of non-DSD blocks
     int          nBlocks[17];
+    // statistics of the ACD engine (lutpack -a)
+    int          nAcdCalls;             // windows offered to ACD
+    int          nAcdOk;                // windows replaced
+    int          nAcdFailed;            // windows ACD could not decompose
+    int          nAcdTooWide;           // windows wider than 2k-1 variables
+    int          nAcdRejGain;           // decompositions that did not save a LUT
+    int          nAcdRejLevel;          // decompositions rejected by the level guard
+    int          nAcdBadStruct;         // malformed decompositions (must stay 0)
+    int          nAcdCollapse;          // windows that collapsed into a single LUT
     // runtime
     abctime      timeCuts;
     abctime      timeTruth;
@@ -128,6 +140,7 @@ struct Lpk_Man_t_
     abctime      timeTruth2;
     abctime      timeTruth3;
     abctime      timeEval;
+    abctime      timeAcd;
     abctime      timeMap;
     abctime      timeOther;
     abctime      timeTotal;
@@ -203,6 +216,8 @@ static inline unsigned * Lpk_FunTruth( Lpk_Fun_t * p, int Num )    { assert( Num
 
 /*=== lpkAbcDec.c ============================================================*/
 extern Abc_Obj_t *    Lpk_Decompose( Lpk_Man_t * pMan, Abc_Ntk_t * pNtk, Vec_Ptr_t * vLeaves, unsigned * pTruth, unsigned * puSupps, int nLutK, int AreaLim, int DelayLim );
+/*=== lpkAcd.c ===============================================================*/
+extern int            Lpk_ResynthesizeNodeAcd( Lpk_Man_t * p );
 /*=== lpkAbcDsd.c ============================================================*/
 extern Lpk_Res_t *    Lpk_DsdAnalize( Lpk_Man_t * pMan, Lpk_Fun_t * p, int nShared );
 extern Lpk_Fun_t *    Lpk_DsdSplit( Lpk_Man_t * pMan, Lpk_Fun_t * p, char * pCofVars, int nCofVars, unsigned uBoundSet );

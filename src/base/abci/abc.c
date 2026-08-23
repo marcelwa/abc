@@ -5272,10 +5272,12 @@ int Abc_CommandLutpack( Abc_Frame_t * pAbc, int argc, char ** argv )
     pPars->fZeroCost    =  0;
     pPars->fFirst       =  0;
     pPars->fOldAlgo     =  0;
+    pPars->fUseAcd      =  0;
+    pPars->nLutSizeUser =  0;
     pPars->fVerbose     =  0;
     pPars->fVeryVerbose =  0;
     Extra_UtilGetoptReset();
-    while ( ( c = Extra_UtilGetopt( argc, argv, "NQSLszfovwh" ) ) != EOF )
+    while ( ( c = Extra_UtilGetopt( argc, argv, "NQSLKszfoavwh" ) ) != EOF )
     {
         switch ( c )
         {
@@ -5323,6 +5325,17 @@ int Abc_CommandLutpack( Abc_Frame_t * pAbc, int argc, char ** argv )
             if ( pPars->nGrowthLevel < 0 || pPars->nGrowthLevel > ABC_INFINITY )
                 goto usage;
             break;
+        case 'K':
+            if ( globalUtilOptind >= argc )
+            {
+                Abc_Print( -1, "Command line switch \"-K\" should be followed by an integer.\n" );
+                goto usage;
+            }
+            pPars->nLutSizeUser = atoi(argv[globalUtilOptind]);
+            globalUtilOptind++;
+            if ( pPars->nLutSizeUser < 3 || pPars->nLutSizeUser > 6 )
+                goto usage;
+            break;
         case 's':
             pPars->fSatur ^= 1;
             break;
@@ -5334,6 +5347,9 @@ int Abc_CommandLutpack( Abc_Frame_t * pAbc, int argc, char ** argv )
             break;
         case 'o':
             pPars->fOldAlgo ^= 1;
+            break;
+        case 'a':
+            pPars->fUseAcd ^= 1;
             break;
         case 'v':
             pPars->fVerbose ^= 1;
@@ -5358,6 +5374,11 @@ int Abc_CommandLutpack( Abc_Frame_t * pAbc, int argc, char ** argv )
         Abc_Print( -1, "This command can only be applied to a logic network.\n" );
         return 1;
     }
+    if ( pPars->fUseAcd && pPars->fOldAlgo )
+    {
+        Abc_Print( -1, "Switches \"-a\" and \"-o\" select different engines and cannot be combined.\n" );
+        return 1;
+    }
     if ( pPars->nVarsShared < 0 || pPars->nVarsShared > 3 )
     {
         Abc_Print( -1, "The number of shared variables (%d) is not in the range 0 <= S <= 3.\n", pPars->nVarsShared );
@@ -5373,7 +5394,7 @@ int Abc_CommandLutpack( Abc_Frame_t * pAbc, int argc, char ** argv )
     return 0;
 
 usage:
-    Abc_Print( -2, "usage: lutpack [-NQSL <num>] [-szfovwh]\n" );
+    Abc_Print( -2, "usage: lutpack [-NQSLK <num>] [-szfoavwh]\n" );
     Abc_Print( -2, "\t           performs \"rewriting\" for LUT network;\n" );
     Abc_Print( -2, "\t           determines LUT size as the max fanin count of a node;\n" );
     Abc_Print( -2, "\t           if the network is not LUT-mapped, packs it into 6-LUTs\n" );
@@ -5382,10 +5403,14 @@ usage:
     Abc_Print( -2, "\t-Q <num> : the max number of LUTs not in MFFC (0 <= num) [default = %d]\n", pPars->nLutsOver );
     Abc_Print( -2, "\t-S <num> : the max number of LUT inputs shared (0 <= num <= 3) [default = %d]\n", pPars->nVarsShared );
     Abc_Print( -2, "\t-L <num> : max level increase after resynthesis (0 <= num) [default = %d]\n", pPars->nGrowthLevel );
+    Abc_Print( -2, "\t-K <num> : the LUT size (3 <= num <= 6); 0 = take it from the LUT library,\n" );
+    Abc_Print( -2, "\t           which ABC defaults to 4 even for a 6-LUT netlist [default = %d]\n", pPars->nLutSizeUser );
     Abc_Print( -2, "\t-s       : toggle iteration till saturation [default = %s]\n", pPars->fSatur? "yes": "no" );
     Abc_Print( -2, "\t-z       : toggle zero-cost replacements [default = %s]\n", pPars->fZeroCost? "yes": "no" );
     Abc_Print( -2, "\t-f       : toggle using only first node and first cut [default = %s]\n", pPars->fFirst? "yes": "no" );
     Abc_Print( -2, "\t-o       : toggle using old implementation [default = %s]\n", pPars->fOldAlgo? "yes": "no" );
+    Abc_Print( -2, "\t-a       : toggle using Ashenhurst-Curtis decomposition as the engine\n" );
+    Abc_Print( -2, "\t           (windows of at most 2K-1 variables) [default = %s]\n", pPars->fUseAcd? "yes": "no" );
     Abc_Print( -2, "\t-v       : toggle verbose printout [default = %s]\n", pPars->fVerbose? "yes": "no" );
     Abc_Print( -2, "\t-w       : toggle detailed printout of decomposed functions [default = %s]\n", pPars->fVeryVerbose? "yes": "no" );
     Abc_Print( -2, "\t-h       : print the command usage\n");

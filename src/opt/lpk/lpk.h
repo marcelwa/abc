@@ -51,6 +51,8 @@ struct Lpk_Par_t_
     int               fZeroCost;     // accept zero-cost replacements
     int               fFirst;        // use root node and first cut only
     int               fOldAlgo;      // use old algorithm
+    int               fUseAcd;       // use Ashenhurst-Curtis decomposition as the engine
+    int               nLutSizeUser;  // (K) LUT size override; 0 = infer as before
     int               fVerbose;      // the verbosiness flag
     int               fVeryVerbose;  // additional verbose info printout
     // internal parameters
