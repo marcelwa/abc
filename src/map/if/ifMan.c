@@ -52,6 +52,9 @@ If_Man_t * If_ManStart( If_Par_t * pPars )
 {
     If_Man_t * p; int v;
     assert( !pPars->fUseDsd || !pPars->fUseTtPerm );
+    /* The ACD memo is keyed on truth-table indices into THIS manager's vTtMem, so it
+     * cannot outlive the manager (see ifDelay.c).  Cleared at both ends. */
+    If_LutDecMemoClear();
     // start the manager
     p = ABC_ALLOC( If_Man_t, 1 );
     memset( p, 0, sizeof(If_Man_t) );
@@ -348,6 +351,8 @@ int If_ManDumpData( If_Man_t * p, FILE * pFile )
 ***********************************************************************/
 void If_ManStop( If_Man_t * p )
 {
+    If_LutDecMemoReport( "if" );
+    If_LutDecMemoClear();
     if ( p->pPars->fDumpFile && p->pPars->nLutSize <= 6 ) 
     {
         char pFileName[1000] = {0};

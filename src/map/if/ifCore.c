@@ -119,6 +119,21 @@ int If_ManPerformMappingComb( If_Man_t * p )
         pObj->EstRefs = (float)1.0;
     }
 
+    /* IF_ACD_WARM: a throwaway mapping pass 1, discarded except for what it leaves
+     * behind -- a cover, hence measured fanout references for the Mode-0 area-flow
+     * estimate and required times for the slack gate.  Pass 1 is repeatable: with
+     * fFirst = 1 the incumbent best cut is neither re-evaluated nor re-inserted.
+     * IF_ACD_WARM=2 is the mechanism-removed control: same round, then the references
+     * are reset to the AIG fanout so only the schedule change survives. */
+    If_LutDecSetWarmDone( 0 );
+    if ( If_LutDecWarm() )
+    {
+        If_ManPerformMappingRound( p, p->pPars->nCutsMax, 0, 1, 1, "Warm" );
+        if ( If_LutDecWarm() == 2 )
+            If_ManResetOriginalRefs( p );
+        If_LutDecSetWarmDone( 1 );
+    }
+
     // delay oriented mapping
     if ( p->pPars->fPreprocess && !p->pPars->fArea )
     {
@@ -196,6 +211,8 @@ int If_ManPerformMappingComb( If_Man_t * p )
         fclose( pTable );
     }
 */
+    If_LutDecCoverReport( p );
+
     p->pPars->FinalDelay = p->RequiredGlo;
     p->pPars->FinalArea  = p->AreaGlo;
     return 1;

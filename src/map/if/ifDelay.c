@@ -412,6 +412,215 @@ int If_CutLutBalanceEval( If_Man_t * p, If_Cut_t * pCut )
     }
 }
 
+
+/*=====================================================================================
+  ACD evaluation memo (agentic-synthesis).
+
+  WHAT.  `acd_evaluate` is a PURE function of the tuple
+
+      ( cut truth table, |cut|, decomposition LUT size, incoming delay profile,
+        try-without-delay-profile flag )
+
+  -- it constructs a fresh `ac_decomposition_impl`, enumerates free-set/bound-set
+  splits of the truth table and returns (feasibility, outgoing delay profile, LUT
+  count).  It reads no mapper state.  Yet the mapper calls it once per wide cut per
+  node per pass and never remembers an answer, so a truth table that occurs at a
+  thousand nodes is decomposed a thousand times.
+
+  KEY.  ABC already hash-conses cut truth tables: `pCut->iCutFunc` is a literal into
+  `p->vTtMem[pCut->nLeaves]`, and `If_CutTruthW` reconstructs the table from exactly
+  (nLeaves, iCutFunc).  Equal (nLeaves, iCutFunc) therefore implies bit-identical
+  truth tables, so the tuple above packs into 64 bits with no truth-table comparison
+  at all:
+
+      [ iCutFunc : 43 ][ profile : 12 ][ nLeaves : 4 ][ LutSize : 4 ][ flag : 1 ]
+
+  The memo is therefore EXACT: a hit returns the value the call would have returned,
+  so the mapper's decisions -- and the netlist it emits -- are unchanged by
+  construction.  This is a pure runtime intervention, and the check that it is one is
+  that the output BLIFs hash equal.
+
+  LIFETIME.  Keyed on `iCutFunc`, the memo is valid for one `If_Man_t` only: a later
+  mapper run rebuilds `vTtMem` and the same index then means a different function.
+  It is cleared in If_ManStart and If_ManStop, which brackets every use.
+
+  SWITCHES (environment, so both arms are the same binary):
+    IF_ACD_MEMO=1       enable the memo.  Off, the path below is the stock one.
+    IF_ACD_MEMO_BITS=n  log2 of the maximum table size (default 23 = 8M slots,
+                        96 MB).  When full the table stops growing and is used
+                        read-mostly; that costs hits, never correctness.
+    IF_ACD_STATS=1      print one summary line per mapper run to stderr.
+    IF_ACD_STATS=2      additionally time the calls (two clock reads per call), which
+                        perturbs the very quantity a timing arm measures -- so it is
+                        for profiling runs only and never for a timed comparison.
+=====================================================================================*/
+
+int If_LutDecMemoOn()
+{
+    static int state = -1;
+    if ( state < 0 ) {
+        const char * s = getenv( "IF_ACD_MEMO" );
+        state = ( s && s[0] && s[0] != '0' ) ? 1 : 0;
+    }
+    return state;
+}
+
+static int If_LutDecStatsLevel()
+{
+    static int state = -1;
+    if ( state < 0 ) {
+        const char * s = getenv( "IF_ACD_STATS" );
+        state = ( s && s[0] ) ? atoi(s) : 0;
+        if ( state < 0 ) state = 0;
+    }
+    return state;
+}
+
+static int If_LutDecMemoMaxBits()
+{
+    static int state = -1;
+    if ( state < 0 ) {
+        const char * s = getenv( "IF_ACD_MEMO_BITS" );
+        state = ( s && s[0] ) ? atoi(s) : 23;
+        if ( state < 12 ) state = 12;
+        if ( state > 27 ) state = 27;
+    }
+    return state;
+}
+
+/* Open-addressed, power-of-two, linear probing.  Key == 0 marks an empty slot and is
+ * unreachable as a real key because nLeaves > LutSize >= 4 forces the nLeaves field
+ * non-zero. */
+static word *     s_pAcdKeys   = NULL;
+static unsigned * s_pAcdVals   = NULL;
+static int        s_nAcdCap    = 0;   /* slots, a power of two                    */
+static int        s_nAcdUsed   = 0;   /* occupied slots                           */
+static int        s_fAcdFull   = 0;   /* table hit its ceiling                    */
+static word       s_nAcdCalls  = 0;
+static word       s_nAcdHits   = 0;
+static word       s_nAcdProbes = 0;
+static abctime    s_AcdTime    = 0;
+
+static inline word If_LutDecMemoHash( word Key )
+{
+    /* splitmix64 finalizer */
+    Key ^= Key >> 30; Key *= ABC_CONST(0xbf58476d1ce4e5b9);
+    Key ^= Key >> 27; Key *= ABC_CONST(0x94d049bb133111eb);
+    Key ^= Key >> 31;
+    return Key;
+}
+
+static void If_LutDecMemoGrow()
+{
+    word * pOldK = s_pAcdKeys;  unsigned * pOldV = s_pAcdVals;
+    int nOld = s_nAcdCap, i;
+    int nNew = nOld ? 2 * nOld : (1 << 12);
+    if ( nNew > (1 << If_LutDecMemoMaxBits()) ) { s_fAcdFull = 1; return; }
+    s_pAcdKeys = ABC_CALLOC( word, nNew );
+    s_pAcdVals = ABC_ALLOC( unsigned, nNew );
+    if ( s_pAcdKeys == NULL || s_pAcdVals == NULL ) {  /* out of memory: keep the old table */
+        ABC_FREE( s_pAcdKeys ); ABC_FREE( s_pAcdVals );
+        s_pAcdKeys = pOldK; s_pAcdVals = pOldV; s_fAcdFull = 1; return;
+    }
+    s_nAcdCap = nNew;
+    for ( i = 0; i < nOld; i++ ) {
+        word k = pOldK[i]; int j;
+        if ( k == 0 ) continue;
+        j = (int)(If_LutDecMemoHash(k) & (word)(nNew - 1));
+        while ( s_pAcdKeys[j] ) j = (j + 1) & (nNew - 1);
+        s_pAcdKeys[j] = k; s_pAcdVals[j] = pOldV[i];
+    }
+    ABC_FREE( pOldK ); ABC_FREE( pOldV );
+}
+
+void If_LutDecMemoClear()
+{
+    ABC_FREE( s_pAcdKeys ); ABC_FREE( s_pAcdVals );
+    s_nAcdCap = s_nAcdUsed = s_fAcdFull = 0;
+    s_nAcdCalls = s_nAcdHits = s_nAcdProbes = 0;
+    s_AcdTime = 0;
+}
+
+void If_LutDecMemoReport( const char * pWhen )
+{
+    if ( !If_LutDecStatsLevel() )
+        return;
+    fprintf( stderr, "ACDMEMO %s on=%d calls=%llu hits=%llu unique=%d cap=%d full=%d probes=%llu",
+             pWhen, If_LutDecMemoOn(), (unsigned long long)s_nAcdCalls,
+             (unsigned long long)s_nAcdHits, s_nAcdUsed, s_nAcdCap, s_fAcdFull,
+             (unsigned long long)s_nAcdProbes );
+    if ( If_LutDecStatsLevel() >= 2 )
+        fprintf( stderr, " acdsec=%.3f", 1.0 * s_AcdTime / CLOCKS_PER_SEC );
+    fprintf( stderr, "\n" );
+}
+
+/* The memoised call.  The truth table is materialised only on a miss, so a hit also
+ * skips If_CutTruthW's copy of up to 32 words. */
+static inline int If_LutDecAcdEvalMemo( If_Man_t * p, If_Cut_t * pCut, int LutSize,
+                                        unsigned * puLeafMask, unsigned * pCost,
+                                        int fTryNoLate )
+{
+    word Key = 0;
+    int iSlot = 0, val;
+    abctime clk = 0;
+    int fStats = If_LutDecStatsLevel();
+
+    s_nAcdCalls++;
+
+    if ( If_LutDecMemoOn() )
+    {
+        Key = ( ( (word)(unsigned)pCut->iCutFunc ) << 21 )
+            | ( ( (word)( *puLeafMask & 0xFFF ) ) << 9 )
+            | ( ( (word)( pCut->nLeaves & 0xF ) ) << 5 )
+            | ( ( (word)( LutSize & 0xF ) ) << 1 )
+            | ( (word)( fTryNoLate ? 1 : 0 ) );
+        assert( Key != 0 );
+        if ( s_nAcdCap == 0 )
+            If_LutDecMemoGrow();
+        if ( s_nAcdCap > 0 )
+        {
+            iSlot = (int)( If_LutDecMemoHash( Key ) & (word)( s_nAcdCap - 1 ) );
+            while ( s_pAcdKeys[iSlot] && s_pAcdKeys[iSlot] != Key )
+                { iSlot = ( iSlot + 1 ) & ( s_nAcdCap - 1 ); s_nAcdProbes++; }
+            if ( s_pAcdKeys[iSlot] == Key )
+            {
+                unsigned Val = s_pAcdVals[iSlot];
+                s_nAcdHits++;
+                val         = (int)( Val & 3 ) - 1;
+                *puLeafMask = ( Val >> 2 ) & 0xFFF;
+                if ( val >= 0 )
+                    *pCost = ( Val >> 14 ) & 0xF;
+                return val;
+            }
+        }
+    }
+
+    if ( fStats >= 2 )
+        clk = Abc_Clock();
+    val = acd_evaluate( If_CutTruthW( p, pCut ), pCut->nLeaves, LutSize, puLeafMask, pCost, fTryNoLate );
+    if ( fStats >= 2 )
+        s_AcdTime += Abc_Clock() - clk;
+
+    /* Insert.  The 0.9 load guard is what keeps the probe loop terminating once the
+     * table has stopped growing: there is always at least one empty slot. */
+    if ( Key && s_nAcdCap > 0 && ( !s_fAcdFull || 10 * s_nAcdUsed < 9 * s_nAcdCap ) )
+    {
+        unsigned Val = (unsigned)( val + 1 ) & 3;
+        assert( val == -1 || val == 1 || val == 2 );
+        Val |= ( *puLeafMask & 0xFFF ) << 2;
+        if ( val >= 0 ) {
+            assert( *pCost <= 15 );
+            Val |= ( *pCost & 0xF ) << 14;
+        }
+        s_pAcdKeys[iSlot] = Key;
+        s_pAcdVals[iSlot] = Val;
+        s_nAcdUsed++;
+        if ( 2 * s_nAcdUsed >= s_nAcdCap && !s_fAcdFull )
+            If_LutDecMemoGrow();
+    }
+    return val;
+}
+
 int If_LutDecEval( If_Man_t * p, If_Cut_t * pCut, If_Obj_t * pObj, int optDelay, int fFirst )
 {
     pCut->fUser = 1;
@@ -488,9 +697,9 @@ int If_LutDecEval( If_Man_t * p, If_Cut_t * pCut, If_Obj_t * pObj, int optDelay,
         }
     }
 
-    /* returns the delay of the decomposition */
-    word *pTruth = If_CutTruthW( p, pCut );
-    int val = acd_evaluate( pTruth, pCut->nLeaves, LutSize, &uLeafMask, &cost, !use_late_arrival );
+    /* returns the delay of the decomposition; memoised on (nLeaves, iCutFunc,
+     * LutSize, uLeafMask, !use_late_arrival), which determines the call exactly */
+    int val = If_LutDecAcdEvalMemo( p, pCut, LutSize, &uLeafMask, &cost, !use_late_arrival );
 
     /* not feasible decomposition */
     pCut->decDelay = uLeafMask;

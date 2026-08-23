@@ -81,6 +81,159 @@ static int If_LutDecWideAll()
     return Cached;
 }
 
+
+/*=====================================================================================
+  Pass-1 repairs for ACD-in-mapping (agentic-synthesis).
+
+  ABC generates decomposable ("wide") cuts in mapping pass 1 and nowhere else, and pass
+  1 is the one round of the schedule that runs before ANY of the quantities a sensible
+  decomposition decision needs exists:
+
+    * there are no required times, so no node has a slack, so a decomposition is taken
+      at every node whether or not it buys any depth.  Tempia Calvino et al. (TCAD
+      2024, Sec. VII-C) name "delay relaxation" as an unexploited way to pay down the
+      resulting area penalty;
+    * there is no cover, so the area-flow estimate `EstRefs` is `pObj->nRefs`, which in
+      a Mode-0 round is the RAW AIG FANOUT (ifMap.c, `If_ObjPerformMappingAnd`).  The
+      cut is priced against a cover that does not exist.  ABC's Mode-1 rounds use the
+      IMap-style running average (Manohararajah, Brown, Vranesic, TCAD 2006) instead --
+      every mode except the one ACD lives in.
+
+  Both defects are removed by the same cheap device: run mapping pass 1 TWICE and throw
+  the first away.  The throwaway round leaves behind a cover, hence measured references
+  and required times, and the real pass 1 then sees both.  Pass 1 is repeatable: with
+  fFirst = 1 the incumbent best cut is neither re-evaluated nor re-inserted, so the
+  second call rebuilds the cut sets from scratch exactly as the first did.
+
+  SWITCHES (environment; both arms are the same binary):
+
+    IF_ACD_WARM=1   throwaway pass 1, and Mode-0 `EstRefs` taken from the resulting
+                    cover instead of the AIG fanout (clamped to >= 1).
+    IF_ACD_WARM=2   MECHANISM-REMOVED CONTROL: the same throwaway pass 1, followed by
+                    If_ManResetOriginalRefs, so the schedule change happens and the
+                    calibrated estimate does not.  1-vs-2 isolates the estimator;
+                    stock-vs-2 isolates the extra round.
+    IF_ACD_SLACK=e  requires IF_ACD_WARM; in the real pass 1 admit a cut wider than the
+                    decomposition LUT size only at nodes the throwaway cover leaves with
+                    slack <= e.  e is in LUT levels.  Off by default (no gate).
+    IF_ACD_COVER=1  census of the FINAL cover: how many LUTs are spent on decompositions,
+                    and how those LUTs distribute over the slack of the node that carries
+                    them.  This is the go/no-go measurement for the slack gate: a
+                    decomposition sitting at positive slack bought no depth.
+=====================================================================================*/
+
+int If_LutDecWarm()
+{
+    static int state = -1;
+    if ( state < 0 ) {
+        const char * s = getenv( "IF_ACD_WARM" );
+        state = ( s && s[0] ) ? atoi(s) : 0;
+        if ( state < 0 || state > 2 ) state = 0;
+    }
+    return state;
+}
+
+/* < 0 means "no gate" */
+float If_LutDecSlackEps()
+{
+    static int   fInit = 0;
+    static float Eps   = -1.0;
+    if ( !fInit ) {
+        const char * s = getenv( "IF_ACD_SLACK" );
+        Eps = ( s && s[0] ) ? (float)atof(s) : (float)-1.0;
+        fInit = 1;
+    }
+    return Eps;
+}
+
+int If_LutDecCoverStats()
+{
+    static int state = -1;
+    if ( state < 0 ) {
+        const char * s = getenv( "IF_ACD_COVER" );
+        state = ( s && s[0] && s[0] != '0' ) ? 1 : 0;
+    }
+    return state;
+}
+
+/* 1 = this node must not be offered cuts wider than the decomposition LUT size.
+ * Inert unless IF_ACD_SLACK is set, and then only meaningful because IF_ACD_WARM has
+ * already left a cover behind: `Required` and the incumbent best cut's `Delay` are both
+ * the throwaway round's, and neither has been touched yet for this node. */
+int If_LutDecSlackGated( If_Man_t * p, If_Obj_t * pObj )
+{
+    float Eps = If_LutDecSlackEps();
+    if ( Eps < 0 )
+        return 0;
+    if ( pObj->nRefs == 0 )                 /* not in the throwaway cover at all */
+        return 1;
+    if ( pObj->Required >= IF_FLOAT_LARGE/2 )
+        return 1;
+    return pObj->Required - If_ObjCutBest(pObj)->Delay > Eps + p->fEpsilon;
+}
+
+/* Census of the final cover.  Called once, after the last round, so `nRefs` and
+ * `Required` are those of the netlist that is about to be written. */
+void If_LutDecCoverReport( If_Man_t * p )
+{
+    If_Obj_t * pObj;
+    int i, b;
+    int nNodes = 0, nDec = 0;
+    double LutAll = 0, LutDec = 0, LutDecExcess = 0;
+    double LutDecSlack = 0, LutDecExcessSlack = 0;
+    int nDecSlack = 0;
+    /* slack buckets, in LUT levels: [<=0], (0,1], (1,2], (2,4], (4,8], (8,inf) */
+    double BucketExcess[6]; int BucketNodes[6];
+    static const float Edge[5] = { 0.0f, 1.0f, 2.0f, 4.0f, 8.0f };
+
+    if ( !If_LutDecCoverStats() )
+        return;
+    for ( b = 0; b < 6; b++ ) { BucketExcess[b] = 0; BucketNodes[b] = 0; }
+
+    If_ManForEachNode( p, pObj, i )
+    {
+        If_Cut_t * pCut;
+        float Slack;
+        int Cost;
+        if ( pObj->nRefs == 0 )
+            continue;
+        pCut = If_ObjCutBest( pObj );
+        Cost = (int)pCut->Cost;
+        if ( Cost <= 0 )
+            Cost = 1;
+        nNodes++;
+        LutAll += Cost;
+        if ( (int)pCut->nLeaves <= p->pPars->nLutDecSize )
+            continue;
+        nDec++;
+        LutDec       += Cost;
+        LutDecExcess += Cost - 1;
+        Slack = pObj->Required >= IF_FLOAT_LARGE/2 ? 1e9f : pObj->Required - pCut->Delay;
+        if ( Slack > p->fEpsilon ) {
+            nDecSlack++;
+            LutDecSlack       += Cost;
+            LutDecExcessSlack += Cost - 1;
+        }
+        for ( b = 0; b < 5; b++ )
+            if ( Slack <= Edge[b] + p->fEpsilon )
+                break;
+        BucketExcess[b] += Cost - 1;
+        BucketNodes[b]++;
+    }
+    fprintf( stderr, "ACDCOVER nodes=%d lut=%.0f decnodes=%d declut=%.0f decexcess=%.0f "
+                     "slacknodes=%d slacklut=%.0f slackexcess=%.0f",
+             nNodes, LutAll, nDec, LutDec, LutDecExcess,
+             nDecSlack, LutDecSlack, LutDecExcessSlack );
+    for ( b = 0; b < 6; b++ )
+        fprintf( stderr, " b%d=%d/%.0f", b, BucketNodes[b], BucketExcess[b] );
+    fprintf( stderr, "\n" );
+}
+
+/* Set by ifCore.c once the throwaway pass 1 has left a cover behind.  Before that the
+ * slack gate has nothing to read and must stay inert. */
+static int s_fAcdWarmDone = 0;
+void If_LutDecSetWarmDone( int f ) { s_fAcdWarmDone = f; }
+
 ////////////////////////////////////////////////////////////////////////
 ///                     FUNCTION DEFINITIONS                         ///
 ////////////////////////////////////////////////////////////////////////
@@ -226,12 +379,16 @@ void If_ObjPerformMappingAnd( If_Man_t * p, If_Obj_t * pObj, int Mode, int fPrep
     static float    CutSelDelay[IF_CUTSEL_MAX_SEEN];
     static int      CutSelLeaves[IF_CUTSEL_MAX_SEEN];
     int nCutSelSeen = 0;
+    /* IF_ACD_SLACK: this node's throwaway-cover slack says a decomposition here would
+     * buy no depth, so do not offer it one.  Read before anything in this call touches
+     * pObj's best cut or required time. */
+    int fAcdSlackGated = ( p->pPars->fUserLutDec && s_fAcdWarmDone ) ? If_LutDecSlackGated( p, pObj ) : 0;
     assert( !If_ObjIsAnd(pObj->pFanin0) || pObj->pFanin0->pCutSet->nCuts > 0 );
     assert( !If_ObjIsAnd(pObj->pFanin1) || pObj->pFanin1->pCutSet->nCuts > 0 );
 
     // prepare
     if ( Mode == 0 )
-        pObj->EstRefs = (float)pObj->nRefs;
+        pObj->EstRefs = ( If_LutDecWarm() == 1 && pObj->nRefs == 0 ) ? (float)1.0 : (float)pObj->nRefs;
     else if ( Mode == 1 )
         pObj->EstRefs = (float)((2.0 * pObj->EstRefs + pObj->nRefs) / 3.0);
     // deref the selected cut
@@ -363,6 +520,8 @@ IfMapBestCutDone:
          * area-flow and exact-area passes can also propose decompositions. */
         if ( p->pPars->fUserLutDec && !fFirst && (int)pCut->nLeaves > p->pPars->nLutDecSize
              && !If_LutDecWideAll() )
+            continue;
+        if ( fAcdSlackGated && (int)pCut->nLeaves > p->pPars->nLutDecSize )
             continue;
         if ( pObj->fSpec && pCut->nLeaves == (unsigned)p->pPars->nLutSize )
             continue;
