@@ -22811,7 +22811,7 @@ int Abc_CommandIf( Abc_Frame_t * pAbc, int argc, char ** argv )
     If_ManSetDefaultPars( pPars );
     pPars->pLutLib = (If_LibLut_t *)Abc_FrameReadLibLut();
     Extra_UtilGetoptReset();
-    while ( ( c = Extra_UtilGetopt( argc, argv, "KCFAGRNTXYZUDEWSJqalepmrsdbgxyzuoiktncfvwh" ) ) != EOF )
+    while ( ( c = Extra_UtilGetopt( argc, argv, "KCFAGRNTXYZUDEWSJqalepmrsdbgxyzuoiktncfvwjh" ) ) != EOF )
     {
         switch ( c )
         {
@@ -23091,6 +23091,9 @@ int Abc_CommandIf( Abc_Frame_t * pAbc, int argc, char ** argv )
         case 'w':
             pPars->fLutDecWideAll ^= 1;
             break;
+        case 'j':
+            pPars->fDecPreSort ^= 1;
+            break;
         case 'h':
         default:
             goto usage;
@@ -23107,6 +23110,13 @@ int Abc_CommandIf( Abc_Frame_t * pAbc, int argc, char ** argv )
     if ( pPars->fLutDecWideAll && !pPars->fUserLutDec )
     {
         Abc_Print( -1, "Switch \"-w\" requires LUT decomposition during mapping (\"-Z num\").\n" );
+        return 1;
+    }
+    /* `-j` reorders the costing of cuts that need a decomposition against those that do
+     * not, so like `-w` it is meaningless without `-Z` and is rejected rather than ignored. */
+    if ( pPars->fDecPreSort && !pPars->fUserLutDec )
+    {
+        Abc_Print( -1, "Switch \"-j\" requires LUT decomposition during mapping (\"-Z num\").\n" );
         return 1;
     }
     if ( pPars->nLutSize == -1 )
@@ -23404,7 +23414,7 @@ usage:
         sprintf(LutSize, "library" );
     else
         sprintf(LutSize, "%d", pPars->nLutSize );
-    Abc_Print( -2, "usage: if [-KCFAGRNTXYZMU num] [-DEW float] [-SJ str] [-qarlepmsdbgxyuoiktnczfvwh]\n" );
+    Abc_Print( -2, "usage: if [-KCFAGRNTXYZMU num] [-DEW float] [-SJ str] [-qarlepmsdbgxyuoiktnczfvwjh]\n" );
     Abc_Print( -2, "\t           performs FPGA technology mapping of the network\n" );
     Abc_Print( -2, "\t-K num   : the number of LUT inputs (2 < num < %d) [default = %s]\n", IF_MAX_LUTSIZE+1, LutSize );
     Abc_Print( -2, "\t-C num   : the max number of priority cuts (0 < num < 2^12) [default = %d]\n", pPars->nCutsMax );
@@ -23447,6 +23457,7 @@ usage:
     Abc_Print( -2, "\t-z       : toggles deriving LUTs when mapping into LUT structures [default = %s]\n", pPars->fDeriveLuts? "yes": "no" );
     Abc_Print( -2, "\t-f       : toggles dumping truth tables into a binary file [default = %s]\n", pPars->fDumpFile? "yes": "no" );
     Abc_Print( -2, "\t-w       : toggles regenerating cuts wider than -Z in every mapping pass (requires -Z) [default = %s]\n", pPars->fLutDecWideAll? "yes": "no" );
+    Abc_Print( -2, "\t-j       : toggles pre-sorting merged cuts narrow-first before costing (requires -Z) [default = %s]\n", pPars->fDecPreSort? "yes": "no" );
     Abc_Print( -2, "\t-v       : toggles verbose output [default = %s]\n", pPars->fVerbose? "yes": "no" );
     Abc_Print( -2, "\t-h       : prints the command usage\n");
     return 1;

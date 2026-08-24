@@ -152,6 +152,7 @@ struct If_Par_t_
     int                fUserLutDec;   // perform Boolean decomposition during mapping
     int                fUserLut2D;    // perform Boolean decomposition during mapping
     int                fLutDecWideAll;// generate cuts wider than nLutDecSize in every mapping pass, not only the first
+    int                fDecPreSort;   // pre-sort merged cuts narrow-first before costing them (`if -j`)
     int                fDumpFile;     // dumping truth tables into a file
     int                fVerbose;      // the verbosity flag
     int                fVerboseTrace; // the verbosity flag
@@ -303,6 +304,11 @@ struct If_Man_t_
     Vec_Int_t *        vVisited2;
     Vec_Int_t *        vCuts;
     Vec_Int_t *        vCutCosts;
+    // decomposition-aware cut pre-sorting (Flothow & Hochberger, ARC 2026) -- see ifMap.c
+    Vec_Ptr_t *        vDecSort;      // Vec_Int_t buckets of fanin-cut-pair indices, keyed on merged leaf count
+    int                nDecMerges;    // cut merges in the current mapping round
+    int                nDecEvals;     // decomposition evaluations surviving the pre-sort in the current round
+    int                nDecExits;     // nodes on which the delay-bounded early exit fired in the current round
     // current cut context for user callbacks
     If_Obj_t *         pCutObjCur;    // current object whose cut is being checked
     If_Cut_t *         pCutCur;       // current cut being checked

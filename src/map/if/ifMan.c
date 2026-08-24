@@ -460,6 +460,16 @@ void If_ManStop( If_Man_t * p )
     Vec_PtrFreeP( &p->vLatchOrder );
     Vec_IntFreeP( &p->vLags );
     Vec_IntFreeP( &p->vDump );
+    /* decomposition-aware cut pre-sorting: buckets are grown on demand and reused across
+     * nodes, so they are owned by the manager and freed exactly once here. */
+    if ( p->vDecSort )
+    {
+        Vec_Int_t * vBucket;
+        int b;
+        Vec_PtrForEachEntry( Vec_Int_t *, p->vDecSort, vBucket, b )
+            Vec_IntFree( vBucket );
+        Vec_PtrFreeP( &p->vDecSort );
+    }
     for ( i = 6; i <= Abc_MaxInt(6,p->pPars->nLutSize); i++ )
         Vec_IntFreeP( &p->vTtDsds[i] );
     for ( i = 6; i <= Abc_MaxInt(6,p->pPars->nLutSize); i++ )

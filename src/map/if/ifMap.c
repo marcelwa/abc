@@ -91,6 +91,71 @@ static int If_LutDecWideAll( If_Man_t * p )
     return p->pPars->fLutDecWideAll || If_LutDecWideAllEnv();
 }
 
+/* ---------------------------------------------------------------------------------------
+ * DECOMPOSITION-AWARE CUT PRE-SORTING AND THE DELAY-BOUNDED EARLY EXIT.
+ *
+ * THE MECHANISM IS NOT OURS.  It is due to
+ *
+ *   C. Flothow and C. Hochberger, "Revisiting Priority Cuts for Technology Mapping of
+ *   LUT-Based FPGAs", ARC 2026, Springer LNCS vol. 16514, doi 10.1007/978-3-032-29365-7_15,
+ *
+ * whose reference implementation is one commit (9e11854, 3 files, +93 lines) at
+ * gitlab.rs.e-technik.tu-darmstadt.de/flothow/2026_arc_abc_changes.  This is a port of it
+ * onto our fork; cite them for it and claim nothing.  Our port differs from theirs in three
+ * deliberate, documented ways, marked (D1)-(D3) at their sites below, plus one soundness
+ * guard (S) that their published mechanism does not have.
+ *
+ * What it does.  In a decomposition-aware mapper the expensive part of costing a cut is
+ * If_LutDecEval(), which is called only for cuts wider than nLutDecSize.  Splitting the
+ * merge loop into a classification phase and a narrow-first evaluation phase means every
+ * cut that needs no decomposition is costed before any cut that does; once the priority
+ * list is full and already achieves the best arrival time this node could possibly reach,
+ * no remaining wide cut can improve it on the delay key, so the rest of the ACD calls are
+ * skipped.
+ *
+ * Switches, all independently settable so that measurement arms differ by one thing:
+ *   `if -j`             enable the pre-sorting (If_Par_t::fDecPreSort).
+ *   IF_PRESORT_NO_EXIT=1  pre-sort but never take the early exit.  This is the ablation
+ *                       that separates the reordering (QoR-neutral by construction: it
+ *                       changes the order in which cuts are costed, not which cuts exist,
+ *                       and If_CutSort's order is total) from the exit (not QoR-neutral).
+ *   IF_DECSTATS=1       print merges / surviving decomposition evaluations / early exits
+ *                       per mapping round to stderr.  It only prints.
+ * --------------------------------------------------------------------------------------- */
+static int If_PreSortNoExit()
+{
+    static int Cached = -1;
+    if ( Cached < 0 )
+    {
+        const char * pName = getenv( "IF_PRESORT_NO_EXIT" );
+        Cached = ( pName != NULL && pName[0] != '\0' && atoi(pName) != 0 );
+    }
+    return Cached;
+}
+
+static int If_DecStatsOn()
+{
+    static int Cached = -1;
+    if ( Cached < 0 )
+    {
+        const char * pName = getenv( "IF_DECSTATS" );
+        Cached = ( pName != NULL && pName[0] != '\0' && atoi(pName) != 0 );
+    }
+    return Cached;
+}
+
+/* (D1) Buckets are grown on demand rather than pre-sized to (nCutsMax+1)^2 pair slots as in
+ * the reference implementation.  At -C 4095 that pre-sizing is ~134 MB per bucket, which is
+ * exactly the configuration this mechanism exists to make affordable. */
+static Vec_Int_t * If_DecSortBucket( If_Man_t * p, int iBucket )
+{
+    if ( p->vDecSort == NULL )
+        p->vDecSort = Vec_PtrAlloc( 8 );
+    while ( Vec_PtrSize(p->vDecSort) <= iBucket )
+        Vec_PtrPush( p->vDecSort, Vec_IntAlloc(64) );
+    return (Vec_Int_t *)Vec_PtrEntry( p->vDecSort, iBucket );
+}
+
 
 /*=====================================================================================
   Pass-1 repairs for ACD-in-mapping (agentic-synthesis).
@@ -380,6 +445,9 @@ void If_ObjPerformMappingAnd( If_Man_t * p, If_Obj_t * pObj, int Mode, int fPrep
     If_Cut_t * pCut0R, * pCut1R;
     int fFunc0R, fFunc1R;
     int i, k, v, iCutDsd, fChange;
+    /* decomposition-aware cut pre-sorting (Flothow & Hochberger, ARC 2026) -- see above */
+    int fPreSort, fPreSortExit, nCutsF0, nCutsF1, nDecBuckets, iBucket, iInBucket, iPair;
+    float TargetDelay;
     int fSave0 = p->pPars->fDelayOpt || p->pPars->fDelayOptLut || p->pPars->fDsdBalance || p->pPars->fUserRecLib || p->pPars->fUserSesLib || p->pPars->fUserLutDec || p->pPars->fUserLut2D ||
         p->pPars->fUseDsdTune || p->pPars->fUseCofVars || p->pPars->fUseAndVars || p->pPars->fUse34Spec || p->pPars->pLutStruct || p->pPars->pFuncCell2 || p->pPars->fUseCheck1 || p->pPars->fUseCheck2 || p->pPars->fEnableCheck07;
     int fUseAndCut = (p->pPars->nAndDelay > 0) || (p->pPars->nAndArea > 0);
@@ -488,10 +556,104 @@ IfMapBestCutDone:
         }
     }
 
-    // generate cuts
-    If_ObjForEachCut( pObj->pFanin0, pCut0, i )
-    If_ObjForEachCut( pObj->pFanin1, pCut1, k )
+    /* PHASE 1 of the pre-sort: classify every fanin-cut pair by the leaf count of its
+     * merged cut, WITHOUT costing it.  Bucket 0 holds the pairs whose merged cut needs no
+     * decomposition (nLeaves <= nLutDecSize); bucket j holds those with nLutDecSize + j
+     * leaves.  Nothing is inserted into the cut set here, so the free slot at
+     * ppCuts[nCuts] serves as scratch for the merge. */
+    nCutsF0 = pObj->pFanin0->pCutSet->nCuts;
+    nCutsF1 = pObj->pFanin1->pCutSet->nCuts;
+    fPreSort = p->pPars->fDecPreSort && p->pPars->fUserLutDec;
+    /* (S) SOUNDNESS GATE -- ours, not theirs.  The early-exit argument is purely about the
+     * DELAY key: no remaining wide cut can improve a full list that already achieves the
+     * best arrival time this node could reach.  That is only true when the list is sorted on
+     * delay first, i.e. p->SortMode == 0.  `if -a` makes even the first round area-sorted
+     * (If_ManPerformMappingRound sets SortMode = 1 whenever pPars->fArea), and there a wide
+     * cut that ties on delay can still win on area flow and would be silently dropped.  The
+     * published mechanism has no such guard; L4b found it necessary. */
+    fPreSortExit = fPreSort && fFirst && p->SortMode == 0 && !If_PreSortNoExit();
+    TargetDelay = IF_MAX( If_ObjArrTime(pObj->pFanin0), If_ObjArrTime(pObj->pFanin1) );
+    nDecBuckets = 1;
+    iBucket = 0;
+    iInBucket = 0;
+    if ( fPreSort )
     {
+        int b, iC0, iC1;
+        nDecBuckets = p->pPars->nLutSize - p->pPars->nLutDecSize + 1;
+        if ( nDecBuckets < 1 )
+            nDecBuckets = 1;
+        for ( b = 0; b < nDecBuckets; b++ )
+            Vec_IntClear( If_DecSortBucket(p, b) );
+        pCut = pCutSet->ppCuts[pCutSet->nCuts];
+        for ( iC0 = 0; iC0 < nCutsF0; iC0++ )
+        for ( iC1 = 0; iC1 < nCutsF1; iC1++ )
+        {
+            pCut0 = pObj->pFanin0->pCutSet->ppCuts[iC0];
+            pCut1 = pObj->pFanin1->pCutSet->ppCuts[iC1];
+            if ( If_WordCountOnes(pCut0->uSign | pCut1->uSign) > p->pPars->nLutSize )
+                continue;
+            pCut0R = pCut0;
+            pCut1R = pCut1;
+            fFunc0R = pCut0->iCutFunc ^ pCut0->fCompl ^ pObj->fCompl0;
+            fFunc1R = pCut1->iCutFunc ^ pCut1->fCompl ^ pObj->fCompl1;
+            if ( !p->pPars->fUseTtPerm || pCut0->nLeaves > pCut1->nLeaves || (pCut0->nLeaves == pCut1->nLeaves && fFunc0R > fFunc1R) )
+            {
+            }
+            else
+            {
+                ABC_SWAP( If_Cut_t *, pCut0R, pCut1R );
+                ABC_SWAP( int, fFunc0R, fFunc1R );
+            }
+            if ( p->pPars->fUseTtPerm )
+            {
+                if ( !If_CutMerge( p, pCut0R, pCut1R, pCut ) )
+                    continue;
+            }
+            else
+            {
+                if ( !If_CutMergeOrdered( p, pCut0, pCut1, pCut ) )
+                    continue;
+            }
+            b = (int)pCut->nLeaves - p->pPars->nLutDecSize;
+            if ( b < 0 )
+                b = 0;
+            if ( b >= nDecBuckets )
+                continue;
+            Vec_IntPush( If_DecSortBucket(p, b), iC0 * nCutsF1 + iC1 );
+        }
+    }
+
+    // generate cuts
+    /* PHASE 2: walk the pairs narrow-first when the pre-sort is on, and in ABC's own order
+     * when it is off.  The cursor below is the ONLY difference between the two paths -- the
+     * costing body that follows is shared verbatim, so a `-j` off arm is matched to a `-j`
+     * on arm by construction and cannot drift. */
+    for ( ; ; )
+    {
+        if ( fPreSort )
+        {
+            /* (D3) The buckets are walked IN PLACE in ascending order.  The reference
+             * implementation first concatenates them into bucket 0's array; the order
+             * costed is the same, the copy is not made. */
+            while ( iBucket < nDecBuckets && iInBucket >= Vec_IntSize(If_DecSortBucket(p, iBucket)) )
+            {
+                iBucket++;
+                iInBucket = 0;
+            }
+            if ( iBucket >= nDecBuckets )
+                break;
+            iPair = Vec_IntEntry( If_DecSortBucket(p, iBucket), iInBucket++ );
+        }
+        else
+        {
+            if ( iInBucket >= nCutsF0 * nCutsF1 )
+                break;
+            iPair = iInBucket++;
+        }
+        i = iPair / nCutsF1;
+        k = iPair % nCutsF1;
+        pCut0 = pObj->pFanin0->pCutSet->ppCuts[i];
+        pCut1 = pObj->pFanin1->pCutSet->ppCuts[k];
         // get the next free cut
         assert( pCutSet->nCuts <= pCutSet->nCutsMax );
         pCut = pCutSet->ppCuts[pCutSet->nCuts];
@@ -537,6 +699,7 @@ IfMapBestCutDone:
             continue;
         p->nCutsMerged++;
         p->nCutsTotal++;
+        p->nDecMerges++;
         // check if this cut is contained in any of the available cuts
         if ( !p->pPars->fSkipCutFilter && If_CutFilter( pCutSet, pCut, fSave0 ) )
             continue;
@@ -744,6 +907,8 @@ IfMapCutEvalDone:
             pCut->Delay = If_CutDelayRecCost3( p, pCut, pObj );
         else if ( p->pPars->fUserLutDec )
         {
+            if ( (int)pCut->nLeaves > p->pPars->nLutDecSize )
+                p->nDecEvals++;
             pCut->Delay = If_LutDecEval( p, pCut, pObj, Mode == 0, fFirst );
             pCut->fUseless = pCut->Delay == ABC_INFINITY;
         }
@@ -792,6 +957,21 @@ IfMapCutEvalDone:
         // insert the cut into storage
         If_CutSort( p, pCutSet, pCut );
 //        If_CutTraverse( p, pObj, pCut );
+        /* THE DELAY-BOUNDED EARLY EXIT (Flothow & Hochberger, ARC 2026).  TargetDelay is the
+         * best arrival time this node could possibly achieve -- a decomposition can at best
+         * absorb the node into the free set of a composition LUT, so it cannot beat the
+         * later of its two fanins' arrivals.  Once (a) every non-decomposable cut has been
+         * costed (iBucket > 0), (b) the priority list is full, and (c) even the WORST cut in
+         * it already achieves TargetDelay, no remaining wide cut can improve the list on the
+         * delay key, so the rest of the ACD calls are skipped.
+         * (D2) The gate is written out explicitly (fFirst and SortMode == 0, folded into
+         * fPreSortExit above) rather than inferred from a round counter. */
+        if ( fPreSortExit && iBucket > 0 && pCutSet->nCuts == pCutSet->nCutsMax
+             && pCutSet->ppCuts[pCutSet->nCuts - 1]->Delay <= TargetDelay + p->fEpsilon )
+        {
+            p->nDecExits++;
+            break;
+        }
     } 
     assert( pCutSet->nCuts > 0 );
 //    If_CutVerifyCuts( pCutSet, !p->pPars->fUseTtPerm );
@@ -969,6 +1149,9 @@ int If_ManPerformMappingRound( If_Man_t * p, int nCutsUsed, int Mode, int fPrepr
     // set the cut number
     p->nCutsUsed   = nCutsUsed;
     p->nCutsMerged = 0;
+    p->nDecMerges  = 0;
+    p->nDecEvals   = 0;
+    p->nDecExits   = 0;
     // make sure the visit counters are all zero
     If_ManForEachNode( p, pObj, i )
         assert( pObj->nVisits == pObj->nVisitsCopy );
@@ -1020,6 +1203,13 @@ int If_ManPerformMappingRound( If_Man_t * p, int nCutsUsed, int Mode, int fPrepr
     // make sure the visit counters are all zero
     If_ManForEachNode( p, pObj, i )
         assert( pObj->nVisits == 0 );
+    /* IF_DECSTATS=1: one line per mapping round on stderr -- merges, the decomposition
+     * evaluations that survived the pre-sort, and the nodes on which the early exit fired.
+     * It only prints; it cannot change the netlist. */
+    if ( If_DecStatsOn() && p->pPars->fUserLutDec )
+        fprintf( stderr, "DECSTATS pass=%d mode=%d sortmode=%d first=%d presort=%d merges=%d decevals=%d exits=%d\n",
+            If_CutSelPass, Mode, p->SortMode, fFirst, p->pPars->fDecPreSort,
+            p->nDecMerges, p->nDecEvals, p->nDecExits );
     // compute required times and stats
     If_ManComputeRequired( p );
 //    Tim_ManPrint( p->pManTim );
