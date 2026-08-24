@@ -69,8 +69,13 @@ static FILE * If_CutSelStatsFile()
 }
 
 /* Allow cuts wider than nLutDecSize to be generated in every mapping pass, not just the
- * first one.  See the use site in If_ObjPerformMappingAnd. */
-static int If_LutDecWideAll()
+ * first one.  See the use site in If_ObjPerformMappingAnd.
+ *
+ * Two spellings enable the same behaviour: the `if -w` switch (If_Par_t::fLutDecWideAll)
+ * and the environment variable IF_LUTDEC_WIDE_ALL.  The variable predates the switch and is
+ * deliberately kept alive so that results recorded before the switch existed can still be
+ * re-derived with a current binary. */
+static int If_LutDecWideAllEnv()
 {
     static int Cached = -1;
     if ( Cached < 0 )
@@ -79,6 +84,11 @@ static int If_LutDecWideAll()
         Cached = ( pName != NULL && pName[0] != '\0' && atoi(pName) != 0 );
     }
     return Cached;
+}
+
+static int If_LutDecWideAll( If_Man_t * p )
+{
+    return p->pPars->fLutDecWideAll || If_LutDecWideAllEnv();
 }
 
 
@@ -519,7 +529,7 @@ IfMapBestCutDone:
          * under a delay-first objective.  IF_LUTDEC_WIDE_ALL=1 lifts the restriction so the
          * area-flow and exact-area passes can also propose decompositions. */
         if ( p->pPars->fUserLutDec && !fFirst && (int)pCut->nLeaves > p->pPars->nLutDecSize
-             && !If_LutDecWideAll() )
+             && !If_LutDecWideAll(p) )
             continue;
         if ( fAcdSlackGated && (int)pCut->nLeaves > p->pPars->nLutDecSize )
             continue;
