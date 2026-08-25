@@ -116,6 +116,37 @@ inline uint32_t acd_max_free_set_vars( uint32_t dflt = 4u )
   return cached > 0 ? static_cast<uint32_t>( cached ) : dflt;
 }
 
+/*! \brief Complete the free-set-size scan instead of stopping at the first
+ *         non-improving size (agentic-synthesis, Track F).
+ *
+ * `find_decomposition` walks the admissible free-set sizes upwards and `break`s out of the
+ * walk as soon as one of them fails to lower the column multiplicity.  That termination
+ * rule is only sound if the minimum multiplicity is monotone in the free-set size, and it
+ * is not: enlarging the free set lengthens the chart columns but also merges them, so
+ * min-mu(|F|+1) can exceed min-mu(|F|) while min-mu(|F|+2) is smaller than both.  Measured
+ * on 7554 decomposable harvested cut functions
+ * (`experiments/2026-08-26-f1-acd-encoding-headroom`), the rule costs one LUT on 843 of
+ * them (11.2 %) -- always the same shape, mu = 3 or 4 at |F| = n-6 where mu = 2 was
+ * available at a larger |F|, i.e. three LUTs emitted where two suffice.
+ *
+ * With IF_ACD_FSSCAN set, every admissible free-set size is evaluated and the best is
+ * kept.  The scan still stops the moment mu <= 2, which is the information-theoretic
+ * optimum (2 LUTs), so wide cuts -- the ones that dominate runtime -- are unaffected: at
+ * |cut| = 11 the only admissible size is |F| = 5 and it already returns mu <= 2.  The
+ * knob is inert on the `use_first` path (`acd_decompose`), which is handed the free set
+ * the evaluation already chose and must reproduce it exactly.
+ */
+inline bool acd_full_fs_scan()
+{
+  static int cached = -1;
+  if ( cached < 0 )
+  {
+    const char* s = std::getenv( "IF_ACD_FSSCAN" );
+    cached = ( s != nullptr && s[0] != '\0' && s[0] != '0' ) ? 1 : 0;
+  }
+  return cached == 1;
+}
+
 /*! \brief Parameters for ac_decomposition */
 struct ac_decomposition_params
 {
@@ -133,6 +164,9 @@ struct ac_decomposition_params
 
   /*! \brief If decomposition with delay profile fails, try without. */
   bool try_no_late_arrival{ false };
+
+  /*! \brief Evaluate every admissible free-set size, not just a non-improving prefix. */
+  bool full_fs_scan{ acd_full_fs_scan() };
 };
 
 /*! \brief Statistics for ac_decomposition */
@@ -370,6 +404,16 @@ private:
         }
       }
 
+      /* Stock ABC leaves the walk at the first free-set size that does not improve the
+       * column multiplicity.  min-mu is not monotone in |F|, so that discards sizes at
+       * which a cheaper decomposition exists; with the full scan on, keep walking.  The
+       * `best_multiplicity > 2` guard preserves the early exit at the optimum, which is
+       * what keeps the wide cuts (where all the runtime is) untouched. */
+      if ( !ps.use_first && ps.full_fs_scan && best_multiplicity > 2 )
+      {
+        continue;
+      }
+
       break;
     }
 
@@ -406,6 +450,12 @@ private:
           {
             continue;
           }
+        }
+
+        /* see the note on the first walk: min-mu is not monotone in |F| */
+        if ( !ps.use_first && ps.full_fs_scan && best_multiplicity > 2 )
+        {
+          continue;
         }
 
         break;
