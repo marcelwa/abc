@@ -502,16 +502,39 @@ private:
       }
     }
 
-    std::sort( multiplicity_set.begin(), multiplicity_set.begin() + size );
-
-    /* count unique */
-    uint32_t multiplicity = 1;
-    for ( auto i = 1u; i < size; ++i )
+    /* Count the distinct values.  The stock code sorts and counts adjacent differences;
+     * this counts them in one pass through a stack-resident open-addressed hash set.
+     * It returns the same number -- the set of values is untouched and only the counting
+     * changes -- so it cannot move the decomposition, let alone the netlist.  It is worth
+     * doing because column_multiplicity5 is the innermost loop of `if -Z`: the two
+     * std::sort instantiations it drives were 18.8 % of a `dcu` run on EPFL `div` and
+     * 27.1 % on `mem_ctrl` (agentic-synthesis, 2026-08-31).
+     *
+     * 256 slots for at most 64 values keeps the load factor at or below 1/4, so probing
+     * is short; `keys` needs no initialisation because `occ` says which slots are live. */
+    constexpr uint32_t kSlots = 256;
+    uint32_t keys[kSlots];
+    uint64_t occ[kSlots / 64] = { 0, 0, 0, 0 };
+    uint32_t multiplicity = 0;
+    for ( auto i = 0u; i < size; ++i )
     {
-      multiplicity += multiplicity_set[i] != multiplicity_set[i - 1] ? 1 : 0;
+      uint32_t const v = multiplicity_set[i];
+      uint32_t h = ( v * 2654435761u ) >> 24;
+      while ( ( occ[h >> 6] >> ( h & 63 ) ) & 1 )
+      {
+        if ( keys[h] == v )
+          break;
+        h = ( h + 1 ) & ( kSlots - 1 );
+      }
+      if ( ( ( occ[h >> 6] >> ( h & 63 ) ) & 1 ) == 0 )
+      {
+        occ[h >> 6] |= UINT64_C( 1 ) << ( h & 63 );
+        keys[h] = v;
+        ++multiplicity;
+      }
     }
 
-    return multiplicity;
+    return size ? multiplicity : 1;
   }
 
   uint32_t column_multiplicity2( STT const& tt, uint32_t free_set_size )
