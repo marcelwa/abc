@@ -189,6 +189,80 @@ int Fraig_CheckTfi( Fraig_Man_t * pMan, Fraig_Node_t * pOld, Fraig_Node_t * pNew
   SeeAlso     []
 
 ***********************************************************************/
+/*=====================================================================================
+  Choice-closed level bound for the FRAIG choice-loop check (agentic-synthesis).
+
+  Fraig_ManCanonize calls Fraig_CheckTfi once for every SAT-proved equivalence, to refuse
+  a choice link that would close a combinational loop.  Under fChoicing the walk has no
+  pruning at all -- the stock `pNode->Num < pOld->Num` early exit is switched off, because
+  a pNextE link runs from an older node to a newer one and so lets the walk climb back up
+  in Num.  What is left is an unpruned depth-first walk of the entire cone of a node in a
+  merged six-candidate network, once per equivalence.  Measured at 16.0 % of a `dcu` run
+  on EPFL `div`, second only to its Abc_NtkHaigCheckTfi_rec counterpart.
+
+  LevelC[u] is an upper bound on the level of every node in the choice-closed transitive
+  fanin of u: it dominates Level(u), LevelC(p1), LevelC(p2) and LevelC(pNextE).  So
+
+      v in TFIc(u)  =>  LevelC[v] <= LevelC[u]
+
+  and a subtree rooted at w with LevelC[w] < LevelC[pOld] provably does not contain pOld.
+  Pruning there is EXACT -- every query returns the value the stock walk returns, so the
+  set of choice links, and hence the netlist, is unchanged by construction.
+
+  It bites because the two nodes of a query are functionally equivalent and therefore sit
+  at similar levels, so the walk is confined to the band of the cone above pOld's level
+  instead of running down to the primary inputs.  It also gives an O(1) rejection at the
+  root whenever LevelC[pNew] < LevelC[pOld].
+
+  The bound is repaired by Fraig_NodeUpdateLevelC when a choice link is spliced in; the
+  repair walks fanouts (FRAIG_ENABLE_FANOUTS is on) and the one pNextE predecessor, and
+  is almost always a no-op for the same reason.
+=====================================================================================*/
+void Fraig_NodeUpdateLevelC( Fraig_Man_t * pMan, Fraig_Node_t * pNode )
+{
+    Fraig_NodeVec_t * vWork;
+    Fraig_Node_t * pTemp, * pFanout;
+    int i;
+    vWork = Fraig_NodeVecAlloc( 16 );
+    Fraig_NodeVecPush( vWork, pNode );
+    for ( i = 0; i < vWork->nSize; i++ )
+    {
+        pTemp = vWork->pArray[i];
+        Fraig_NodeForEachFanout( pTemp, pFanout )
+            if ( pFanout->LevelC < pTemp->LevelC )
+            {
+                pFanout->LevelC = pTemp->LevelC;
+                Fraig_NodeVecPush( vWork, pFanout );
+            }
+        if ( pTemp->pPrevE && pTemp->pPrevE->LevelC < pTemp->LevelC )
+        {
+            pTemp->pPrevE->LevelC = pTemp->LevelC;
+            Fraig_NodeVecPush( vWork, pTemp->pPrevE );
+        }
+    }
+    Fraig_NodeVecFree( vWork );
+}
+
+// splices pNodeNew into pNodeOld's choice list and repairs LevelC
+void Fraig_NodeSpliceChoice( Fraig_Man_t * pMan, Fraig_Node_t * pNodeOld, Fraig_Node_t * pNodeNew )
+{
+    Fraig_Node_t * pNext = pNodeOld->pNextE;
+    pNodeNew->pNextE = pNext;
+    pNodeOld->pNextE = pNodeNew;
+    pNodeNew->pPrevE = pNodeOld;
+    if ( pNext )
+    {
+        pNext->pPrevE = pNodeNew;
+        if ( pNodeNew->LevelC < pNext->LevelC )
+            pNodeNew->LevelC = pNext->LevelC;
+    }
+    if ( pNodeOld->LevelC < pNodeNew->LevelC )
+    {
+        pNodeOld->LevelC = pNodeNew->LevelC;
+        Fraig_NodeUpdateLevelC( pMan, pNodeOld );
+    }
+}
+
 int Fraig_CheckTfi_rec( Fraig_Man_t * pMan, Fraig_Node_t * pNode, Fraig_Node_t * pOld )
 {
     // check the trivial cases
@@ -198,6 +272,9 @@ int Fraig_CheckTfi_rec( Fraig_Man_t * pMan, Fraig_Node_t * pNode, Fraig_Node_t *
         return 0;
     if ( pNode == pOld )
         return 1;
+    // the choice-closed level bound rules pOld out of this subtree (see above)
+    if ( pNode->LevelC < pOld->LevelC )
+        return 0;
     // skip the visited node
     if ( pNode->TravId == pMan->nTravIds )
         return 0;

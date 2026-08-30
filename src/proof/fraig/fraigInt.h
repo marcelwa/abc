@@ -210,6 +210,9 @@ struct Fraig_NodeStruct_t_
     int                   Num;           // the unique number (SAT var number) of this node 
     int                   NumPi;         // if the node is a PI, this is its variable number
     int                   Level;         // the level of the node
+    int                   LevelC;        // max Level over the choice-closed transitive fanin
+                                         // (agentic-synthesis: prunes Fraig_CheckTfi; see
+                                         //  the comment above Fraig_CheckTfi_rec)
     int                   nRefs;         // the number of references of the node
     int                   TravId;        // the traversal ID (use to avoid cleaning marks)
     int                   TravId2;       // the traversal ID (use to avoid cleaning marks)
@@ -239,6 +242,7 @@ struct Fraig_NodeStruct_t_
     Fraig_Node_t *        pNextF;        // the next node in the functional (simulation) hash table
     Fraig_Node_t *        pNextD;        // the next node in the list of nodes based on dynamic simulation
     Fraig_Node_t *        pNextE;        // the next structural choice (functionally-equivalent node)
+    Fraig_Node_t *        pPrevE;        // the node whose pNextE points here (agentic-synthesis)
     Fraig_Node_t *        pRepr;         // the canonical functional representative of the node
 
     // simulation data
@@ -400,6 +404,8 @@ extern void                Fraig_TablePrintStatsF( Fraig_Man_t * pMan );
 extern void                Fraig_TablePrintStatsF0( Fraig_Man_t * pMan );
 extern int                 Fraig_TableRehashF0( Fraig_Man_t * pMan, int fLinkEquiv );
 /*=== fraigUtil.c ===============================================================*/
+extern void                Fraig_NodeUpdateLevelC( Fraig_Man_t * pMan, Fraig_Node_t * pNode );
+extern void                Fraig_NodeSpliceChoice( Fraig_Man_t * pMan, Fraig_Node_t * pNodeOld, Fraig_Node_t * pNodeNew );
 extern int                 Fraig_NodeCountPis( Msat_IntVec_t * vVars, int nVarsPi );
 extern int                 Fraig_NodeCountSuppVars( Fraig_Man_t * p, Fraig_Node_t * pNode, int fSuppStr );
 extern int                 Fraig_NodesCompareSupps( Fraig_Man_t * p, Fraig_Node_t * pOld, Fraig_Node_t * pNew );

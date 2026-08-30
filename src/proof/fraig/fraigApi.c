@@ -285,8 +285,7 @@ Fraig_Node_t * Fraig_NodeMux( Fraig_Man_t * p, Fraig_Node_t * pC, Fraig_Node_t *
 void Fraig_NodeSetChoice( Fraig_Man_t * pMan, Fraig_Node_t * pNodeOld, Fraig_Node_t * pNodeNew )
 {
 //    assert( pMan->fChoicing );
-    pNodeNew->pNextE = pNodeOld->pNextE;
-    pNodeOld->pNextE = pNodeNew;
+    Fraig_NodeSpliceChoice( pMan, pNodeOld, pNodeNew );
     pNodeNew->pRepr  = pNodeOld;
 }
 

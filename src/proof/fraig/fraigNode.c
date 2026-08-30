@@ -179,6 +179,11 @@ Fraig_Node_t * Fraig_NodeCreate( Fraig_Man_t * p, Fraig_Node_t * p1, Fraig_Node_
 
     // compute the level of this node
     pNode->Level = 1 + Abc_MaxInt(Fraig_Regular(p1)->Level, Fraig_Regular(p2)->Level);
+    // choice-closed level: an upper bound on the level of anything in the node's
+    // choice-closed transitive fanin.  A fanin's LevelC may already exceed its own Level
+    // if a taller choice has been attached under it, so take the max of all three.
+    pNode->LevelC = Abc_MaxInt( pNode->Level,
+        Abc_MaxInt(Fraig_Regular(p1)->LevelC, Fraig_Regular(p2)->LevelC) );
     pNode->fInv  = Fraig_NodeIsSimComplement(p1) & Fraig_NodeIsSimComplement(p2);
     pNode->fFailTfo = Fraig_Regular(p1)->fFailTfo | Fraig_Regular(p2)->fFailTfo;
 

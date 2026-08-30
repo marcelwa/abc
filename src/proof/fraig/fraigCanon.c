@@ -185,8 +185,7 @@ Fraig_Node_t * Fraig_NodeAndCanon( Fraig_Man_t * pMan, Fraig_Node_t * p1, Fraig_
         { 
             // if the old node is not in the TFI of the new node and choicing 
             // is enabled, add the new node to the list of equivalent ones
-            pNodeNew->pNextE = pNodeOld->pNextE;
-            pNodeOld->pNextE = pNodeNew;
+            Fraig_NodeSpliceChoice( pMan, pNodeOld, pNodeNew );
         }
         // set the canonical representative of this node
         pNodeNew->pRepr = pNodeOld;
