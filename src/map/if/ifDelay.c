@@ -459,8 +459,14 @@ int If_LutDecMemoOn()
 {
     static int state = -1;
     if ( state < 0 ) {
+        /* Default ON since 2026-08-31.  The memo is exact by construction -- a hit returns
+         * the value the call would have returned -- and was measured bit-identical
+         * (content_sha256 equal) on 31 of 31 benchmarks in both the -K 8 and the -K 11 -a
+         * configuration; see knowledge/findings/2026-08-23-memoising-acd-evaluation-halves-
+         * the-mapper-at-a-bit-identical-netlist.md.  IF_ACD_MEMO=0 restores the stock path,
+         * which is what the A/B arm of a timing study uses. */
         const char * s = getenv( "IF_ACD_MEMO" );
-        state = ( s && s[0] && s[0] != '0' ) ? 1 : 0;
+        state = ( s && s[0] && s[0] == '0' ) ? 0 : 1;
     }
     return state;
 }
