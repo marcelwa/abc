@@ -33,6 +33,8 @@ struct Msat_Order_t_
     Msat_Solver_t *      pSat;         // the SAT solver 
     Msat_IntVec_t *      vIndex;       // the heap
     Msat_IntVec_t *      vHeap;        // the mapping of var num into its heap num
+    Msat_IntVec_t *      vDirty;       // every var whose vIndex entry was made non-zero
+                                       // since the last Msat_OrderClean (agentic-synthesis)
 };
 
 //The solver can communicate to the variable order the following parts:
@@ -83,6 +85,7 @@ Msat_Order_t * Msat_OrderAlloc( Msat_Solver_t * pSat )
     p->pSat   = pSat;
     p->vIndex = Msat_IntVecAlloc( 0 );
     p->vHeap  = Msat_IntVecAlloc( 0 );
+    p->vDirty = Msat_IntVecAlloc( 1024 );
     Msat_OrderSetBounds( p, pSat->nVarsAlloc );
     return p;
 }
@@ -100,9 +103,15 @@ Msat_Order_t * Msat_OrderAlloc( Msat_Solver_t * pSat )
 ***********************************************************************/
 void Msat_OrderSetBounds( Msat_Order_t * p, int nVarsMax )
 {
+    int nOld = p->vIndex->nSize;
     Msat_IntVecGrow( p->vIndex, nVarsMax );
     Msat_IntVecGrow( p->vHeap, nVarsMax + 1 );
     p->vIndex->nSize = nVarsMax;
+    // agentic-synthesis: Msat_IntVecGrow reallocs without initialising, and
+    // Msat_OrderClean no longer sweeps the whole array (see there), so the tail is
+    // zeroed here instead -- once per resize rather than once per SAT call.
+    if ( nVarsMax > nOld )
+        memset( p->vIndex->pArray + nOld, 0, sizeof(int) * (size_t)(nVarsMax - nOld) );
     p->vHeap->nSize = 0;
 }
 
@@ -117,11 +126,27 @@ void Msat_OrderSetBounds( Msat_Order_t * p, int nVarsMax )
   SeeAlso     []
 
 ***********************************************************************/
+/* agentic-synthesis: this used to sweep the WHOLE vIndex array to zero on entry -- one
+ * pass over every SAT variable ever created -- and then write only the cone's entries.
+ * Called once per SAT call by Msat_SolverPrepare, that is O(|all variables|) per call
+ * regardless of how small the cone is, and in an incremental FRAIG sweep over a merged
+ * six-candidate network the variable pool is the whole merged AIG.  Profiled inside
+ * `dcu`'s merge on EPFL `hyp` (about 1.3 M FRAIG nodes) it was 22.6 % of the run.
+ *
+ * Only entries that were made non-zero need clearing, and every such write is recorded:
+ * a variable's vIndex entry becomes non-zero only in the loop below (the cone) and in
+ * Msat_HeapInsert (a variable put back by Msat_OrderVarUnassigned, which may be outside
+ * the cone).  Both push onto vDirty.  Percolation and Msat_HeapGetTop only move or clear
+ * entries of variables that are already in the heap and therefore already recorded.
+ * Clearing a variable twice is harmless, so duplicates in vDirty do not matter.
+ *
+ * Exact: the array this leaves behind is the array the sweep left behind. */
 void Msat_OrderClean( Msat_Order_t * p, Msat_IntVec_t * vCone )
 {
     int i;
-    for ( i = 0; i < p->vIndex->nSize; i++ )
-        p->vIndex->pArray[i] = 0;
+    for ( i = 0; i < p->vDirty->nSize; i++ )
+        p->vIndex->pArray[ p->vDirty->pArray[i] ] = 0;
+    Msat_IntVecClear( p->vDirty );
     for ( i = 0; i < vCone->nSize; i++ )
     {
         assert( i+1 < p->vHeap->nCap );
@@ -129,6 +154,7 @@ void Msat_OrderClean( Msat_Order_t * p, Msat_IntVec_t * vCone )
 
         assert( vCone->pArray[i] < p->vIndex->nSize );
         p->vIndex->pArray[vCone->pArray[i]] = i+1;
+        Msat_IntVecPush( p->vDirty, vCone->pArray[i] );
     }
     p->vHeap->nSize = vCone->nSize + 1;
 }
@@ -164,6 +190,7 @@ void Msat_OrderFree( Msat_Order_t * p )
 {
     Msat_IntVecFree( p->vHeap );
     Msat_IntVecFree( p->vIndex );
+    Msat_IntVecFree( p->vDirty );
     ABC_FREE( p );
 }
 
@@ -335,6 +362,8 @@ int Msat_HeapGetTop( Msat_Order_t * p )
 void Msat_HeapInsert( Msat_Order_t * p, int n )
 {
     assert( HOKAY(p, n) );
+    if ( p->vIndex->pArray[n] == 0 )
+        Msat_IntVecPush( p->vDirty, n );   // agentic-synthesis: see Msat_OrderClean
     p->vIndex->pArray[n] = HSIZE(p);
     Msat_IntVecPush( p->vHeap, n );
     Msat_HeapPercolateUp( p, p->vIndex->pArray[n] );
