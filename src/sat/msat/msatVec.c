@@ -18,6 +18,9 @@
 
 ***********************************************************************/
 
+// agentic-synthesis: this file defines the out-of-line versions that fraig/ links
+// against, so it must not see the inline redirections in msatInt.h.
+#define MSAT_VEC_KEEP_CALLS
 #include "msatInt.h"
 
 ABC_NAMESPACE_IMPL_START

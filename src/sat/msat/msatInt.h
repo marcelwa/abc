@@ -166,6 +166,61 @@ struct Msat_IntVec_t_
     int                 nCap;
 };
 
+/*=====================================================================================
+  Inlined vector accessors inside the solver package (agentic-synthesis).
+
+  Msat_ClauseVecReadSize/ReadArray/Push and the Msat_IntVec equivalents are one-line
+  accessors that live in msatClauseVec.c and msatVec.c, so every call from the propagation
+  loop in msatSolverSearch.c is a cross-translation-unit call that the compiler cannot see
+  through.  In the FRAIG SAT sweep that drives the choice-union merge this is not a
+  rounding error: profiled on EPFL `sqrt`, Msat_ClauseVecPush was 7.9 % and
+  Msat_ClauseVecReadSize 5.4 % of the whole run in SELF time -- almost all of it call
+  overhead around two or three instructions of work.
+
+  The out-of-line definitions stay, because fraig/ sees only the public msat.h and cannot
+  see these structs.  Inside the package the names are redirected to inline twins.  The
+  two files that define the out-of-line versions set MSAT_VEC_KEEP_CALLS first.
+
+  This is a pure refactor: same reads, same writes, same growth policy, same asserts.
+=====================================================================================*/
+#ifndef MSAT_VEC_KEEP_CALLS
+
+extern void                    Msat_ClauseVecGrow( Msat_ClauseVec_t * p, int nCapMin );
+extern void                    Msat_IntVecGrow( Msat_IntVec_t * p, int nCapMin );
+
+static inline int              Msat_ClauseVecReadSizeI ( Msat_ClauseVec_t * p )         { return p->nSize;  }
+static inline Msat_Clause_t ** Msat_ClauseVecReadArrayI( Msat_ClauseVec_t * p )         { return p->pArray; }
+static inline Msat_Clause_t *  Msat_ClauseVecReadEntryI( Msat_ClauseVec_t * p, int i )  { assert( i >= 0 && i < p->nSize ); return p->pArray[i]; }
+static inline void             Msat_ClauseVecPushI( Msat_ClauseVec_t * p, Msat_Clause_t * Entry )
+{
+    if ( p->nSize == p->nCap )
+        Msat_ClauseVecGrow( p, p->nCap < 16 ? 16 : 2 * p->nCap );
+    p->pArray[p->nSize++] = Entry;
+}
+
+static inline int              Msat_IntVecReadSizeI ( Msat_IntVec_t * p )               { return p->nSize;  }
+static inline int *            Msat_IntVecReadArrayI( Msat_IntVec_t * p )               { return p->pArray; }
+static inline int              Msat_IntVecReadEntryI( Msat_IntVec_t * p, int i )        { assert( i >= 0 && i < p->nSize ); return p->pArray[i]; }
+static inline void             Msat_IntVecWriteEntryI( Msat_IntVec_t * p, int i, int Entry ) { assert( i >= 0 && i < p->nSize ); p->pArray[i] = Entry; }
+static inline void             Msat_IntVecPushI( Msat_IntVec_t * p, int Entry )
+{
+    if ( p->nSize == p->nCap )
+        Msat_IntVecGrow( p, p->nCap < 16 ? 16 : 2 * p->nCap );
+    p->pArray[p->nSize++] = Entry;
+}
+
+#define Msat_ClauseVecReadSize   Msat_ClauseVecReadSizeI
+#define Msat_ClauseVecReadArray  Msat_ClauseVecReadArrayI
+#define Msat_ClauseVecReadEntry  Msat_ClauseVecReadEntryI
+#define Msat_ClauseVecPush       Msat_ClauseVecPushI
+#define Msat_IntVecReadSize      Msat_IntVecReadSizeI
+#define Msat_IntVecReadArray     Msat_IntVecReadArrayI
+#define Msat_IntVecReadEntry     Msat_IntVecReadEntryI
+#define Msat_IntVecWriteEntry    Msat_IntVecWriteEntryI
+#define Msat_IntVecPush          Msat_IntVecPushI
+
+#endif
+
 ////////////////////////////////////////////////////////////////////////
 ///                       GLOBAL VARIABLES                           ///
 ////////////////////////////////////////////////////////////////////////
