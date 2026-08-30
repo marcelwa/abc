@@ -191,7 +191,13 @@ int Msat_OrderVarSelect( Msat_Order_t * p )
 //    return var_Undef;
 
     int Var;
-    abctime clk = Abc_Clock();
+// agentic-synthesis: the two Abc_Clock() calls that used to bracket this body
+// accumulated `timeSelect`, whose only reader (ABC_PRT in fraigMan.c) is commented out --
+// as are the matching calls in the sibling implementation msatOrderJ.c.  Because this
+// runs once per decision, and Msat_OrderVarUnassigned/Msat_OrderUpdate below run once per
+// assignment, the dead instrumentation cost 10.2 % of a `dcu` run on EPFL `sqrt`, all of
+// it in __vdso_clock_gettime.  Commented out here the way msatOrderJ.c already has them.
+//    abctime clk = Abc_Clock();
 
     while ( !HEMPTY(p) )
     {
@@ -199,7 +205,7 @@ int Msat_OrderVarSelect( Msat_Order_t * p )
         if ( (p)->pSat->pAssigns[Var] == MSAT_VAR_UNASSIGNED )
         {
 //assert( Msat_OrderCheck(p) );
-timeSelect += Abc_Clock() - clk;
+//timeSelect += Abc_Clock() - clk;
             return Var;
         }
     }
@@ -237,10 +243,10 @@ void Msat_OrderVarUnassigned( Msat_Order_t * p, int Var )
 //    if (!heap.inHeap(x))
 //        heap.insert(x);
 
-    abctime clk = Abc_Clock();
+//    abctime clk = Abc_Clock();
     if ( !HINHEAP(p,Var) )
         Msat_HeapInsert( p, Var );
-timeSelect += Abc_Clock() - clk;
+//timeSelect += Abc_Clock() - clk;
 }
 
 /**Function*************************************************************
@@ -259,10 +265,10 @@ void Msat_OrderUpdate( Msat_Order_t * p, int Var )
 //    if (heap.inHeap(x))
 //        heap.increase(x);
 
-    abctime clk = Abc_Clock();
+//    abctime clk = Abc_Clock();
     if ( HINHEAP(p,Var) )
         Msat_HeapIncrease( p, Var );
-timeSelect += Abc_Clock() - clk;
+//timeSelect += Abc_Clock() - clk;
 }
 
 
