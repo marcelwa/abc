@@ -20605,19 +20605,19 @@ int Abc_CommandDcUnion( Abc_Frame_t * pAbc, int argc, char ** argv )
     extern void Abc_NtkFraigStoreClean();
 
     Abc_Ntk_t * pNtk = Abc_FrameReadNtk(pAbc);
-    Abc_Ntk_t * pPre = NULL, * pCand, * pTemp, * pRes = NULL;
+    Abc_Ntk_t * pPre = NULL, * pDch = NULL, * pCand, * pTemp, * pRes = NULL;
     char * pLabels[ABC_DCU_MAX_CAND];
     char * pScripts[ABC_DCU_MAX_CAND];
     char * pSetCopy = NULL;
     const char * pSet = NULL;
     int nLutSizes[ABC_DCU_MAX_CAND], nLutSizeNum = 0;
     int nCands = 0, nStored = 0, nIters = 1, nBTLimit = 1000, TimeOut = 0;
-    int fWide = 0, fArea = 0, fVerbose = 0, fFailed = 0;
+    int fWide = 0, fArea = 0, fHoist = 0, fVerbose = 0, fFailed = 0;
     int c, i, r;
     abctime clkStart, clkCand;
 
     Extra_UtilGetoptReset();
-    while ( ( c = Extra_UtilGetopt( argc, argv, "KCITBawvh" ) ) != EOF )
+    while ( ( c = Extra_UtilGetopt( argc, argv, "KCITBadwvh" ) ) != EOF )
     {
         switch ( c )
         {
@@ -20685,6 +20685,9 @@ int Abc_CommandDcUnion( Abc_Frame_t * pAbc, int argc, char ** argv )
             break;
         case 'a':
             fArea ^= 1;
+            break;
+        case 'd':
+            fHoist ^= 1;
             break;
         case 'w':
             fWide ^= 1;
@@ -20764,6 +20767,37 @@ int Abc_CommandDcUnion( Abc_Frame_t * pAbc, int argc, char ** argv )
     for ( r = 0; r < nIters && !fFailed; r++ )
     {
         nStored = 0;
+        // -d: run `dch` once on the starting network and share it across every candidate
+        // whose body begins with it.  Abc_NtkDup relinks choice nodes, so a duplicate of
+        // the dch network carries the same choices; writing it out as AIGER would not
+        // (measured: `&get -m; &w; &r; &put` on cavlc turns 162 choices into 0 and moves
+        // the mapped result from 776/18 to 768/17), which is why this can only be done
+        // in-process.  Whether it changes the union's result is an empirical question --
+        // dch is deterministic, but it is run on the same network either way, so it
+        // should not.  Measure before using it.
+        if ( fHoist )
+        {
+            int nDchCands = 0;
+            for ( i = 0; i < nCands; i++ )
+                if ( !strncmp(pScripts[i], "dch; ", 5) )
+                    nDchCands++;
+            if ( nDchCands > 1 )
+            {
+                clkCand = Abc_Clock();
+                Abc_FrameReplaceCurrentNetwork( pAbc, Abc_NtkDup(pPre) );
+                if ( Cmd_CommandExecute( pAbc, "dch" ) )
+                {
+                    Abc_Print( -1, "dcu: the hoisted \"dch\" failed.\n" );
+                    fFailed = 1;
+                    break;
+                }
+                pDch = Abc_NtkDup( Abc_FrameReadNtk(pAbc) );
+                if ( fVerbose )
+                    Abc_Print( 1, "dcu: round %d hoisted dch   and =%8d  lev =%5d  choices =%7d  %8.2f sec\n",
+                        r + 1, Abc_NtkNodeNum(pDch), Abc_AigLevel(pDch),
+                        Abc_NtkGetChoiceNum(pDch), (float)(Abc_Clock() - clkCand)/CLOCKS_PER_SEC );
+            }
+        }
         for ( i = 0; i < nCands; i++ )
         {
             clkCand = Abc_Clock();
@@ -20773,6 +20807,20 @@ int Abc_CommandDcUnion( Abc_Frame_t * pAbc, int argc, char ** argv )
                     TimeOut, pLabels[i] );
                 continue;
             }
+            if ( pDch && !strncmp(pScripts[i], "dch; ", 5) )
+            {
+                pCand = Abc_NtkDup( pDch );
+                Abc_FrameReplaceCurrentNetwork( pAbc, pCand );
+                if ( Cmd_CommandExecute( pAbc, pScripts[i] + 5 ) )
+                {
+                    Abc_Print( -1, "dcu: candidate \"%s\" (\"%s\") failed.\n", pLabels[i], pScripts[i] + 5 );
+                    fFailed = 1;
+                    break;
+                }
+                pCand = Abc_NtkDup( Abc_FrameReadNtk(pAbc) );
+            }
+            else
+            {
             pCand = Abc_NtkDup( pPre );
             if ( pScripts[i][0] )
             {
@@ -20784,6 +20832,7 @@ int Abc_CommandDcUnion( Abc_Frame_t * pAbc, int argc, char ** argv )
                     break;
                 }
                 pCand = Abc_NtkDup( Abc_FrameReadNtk(pAbc) );
+            }
             }
             if ( !Abc_NtkIsStrash(pCand) )
             {
@@ -20804,6 +20853,11 @@ int Abc_CommandDcUnion( Abc_Frame_t * pAbc, int argc, char ** argv )
                     (float)(Abc_Clock() - clkCand)/CLOCKS_PER_SEC );
             Abc_NtkDelete( pCand );
             nStored++;
+        }
+        if ( pDch )
+        {
+            Abc_NtkDelete( pDch );
+            pDch = NULL;
         }
         if ( fFailed )
             break;
@@ -20846,6 +20900,8 @@ int Abc_CommandDcUnion( Abc_Frame_t * pAbc, int argc, char ** argv )
         }
     }
 
+    if ( pDch )
+        Abc_NtkDelete( pDch );
     if ( pPre )
         Abc_NtkDelete( pPre );
     for ( i = 0; i < nCands; i++ )
@@ -20880,6 +20936,8 @@ usage:
     Abc_Print( -2, "\t         --cand-timeout, which runs each candidate in its own process.\n" );
     Abc_Print( -2, "\t-B num : conflict limit used by the restore [default = %d]\n", 1000 );
     Abc_Print( -2, "\t-a     : with -I, expand each round's cover with \"if -K 6 -a\" [default = \"if -K 6\"]\n" );
+    Abc_Print( -2, "\t-d     : run \"dch\" once and share it across the decomposition candidates.\n" );
+    Abc_Print( -2, "\t         Only possible in-process: an AIGER round trip drops the choices.\n" );
     Abc_Print( -2, "\t-w     : make the -K candidates use the wide-cut variant (\"if -w\")\n" );
     Abc_Print( -2, "\t-v     : print per-candidate statistics [default = %s]\n", fVerbose? "yes": "no" );
     Abc_Print( -2, "\t-h     : print the command usage\n" );
