@@ -284,6 +284,7 @@ static int Abc_CommandAigSim                 ( Abc_Frame_t * pAbc, int argc, cha
 static int Abc_CommandFraig                  ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandFraigTrust             ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandFraigStore             ( Abc_Frame_t * pAbc, int argc, char ** argv );
+static int Abc_CommandDcUnion                ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandFraigRestore           ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandFraigClean             ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandFraigSweep             ( Abc_Frame_t * pAbc, int argc, char ** argv );
@@ -1141,6 +1142,7 @@ void Abc_Init( Abc_Frame_t * pAbc )
     Cmd_CommandAdd( pAbc, "Fraiging",     "fraig_trust",   Abc_CommandFraigTrust,       1 );
     Cmd_CommandAdd( pAbc, "Fraiging",     "fraig_store",   Abc_CommandFraigStore,       0 );
     Cmd_CommandAdd( pAbc, "Fraiging",     "fraig_restore", Abc_CommandFraigRestore,     1 );
+    Cmd_CommandAdd( pAbc, "Fraiging",     "dcu",           Abc_CommandDcUnion,          1 );
     Cmd_CommandAdd( pAbc, "Fraiging",     "fraig_clean",   Abc_CommandFraigClean,       0 );
     Cmd_CommandAdd( pAbc, "Fraiging",     "fraig_sweep",   Abc_CommandFraigSweep,       1 );
     Cmd_CommandAdd( pAbc, "Fraiging",     "dress",         Abc_CommandFraigDress,       1 );
@@ -20508,6 +20510,379 @@ usage:
     Abc_Print( -2, "\t        saves the current network in the AIG database\n" );
 //    Abc_Print( -2, "\t-d    : toggle duplication of logic [default = %s]\n", fDuplicate? "yes": "no" );
     Abc_Print( -2, "\t-h    : print the command usage\n");
+    return 1;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Decomposition choice-union: candidates as choices, not substitutions.]
+
+  Description [Generates several candidate networks from the current network,
+  merges them into one choice network with Abc_NtkFraigStore/Abc_NtkFraigRestore,
+  and leaves the merged network as the current network, ready to be mapped.
+
+  This is the pipeline that harness/config/recipes-ta4-union-vs-sota-size.yaml and
+  harness/config/recipes-ta3-decomp-choice-iter.yaml each spell out as a sixty-command
+  ABC script, and that harness/tools/dcunion.py drives from outside; see
+  knowledge/methods/decomposition-choice-union.md for what it is for.
+
+  Two properties are deliberate and are enforced here rather than left to the caller.
+
+  (1) The candidates are *unioned*, not substituted.  Each is stored beside the
+  original so that the mapper's own cut enumeration picks, per cone, which
+  candidate's structure to use.  W6 (experiments/2026-08-26-w6-c0) showed that a
+  decomposed cover re-strashed *over* the original loses the decomposition at `st`.
+
+  (2) Nothing rebuilds choices after the restore.  Running `dch -f` on the restored
+  network makes it recompute its own choice set from the representative nodes and
+  discards most of what was merged in -- see
+  knowledge/findings/2026-08-30-dch-f-after-fraig-restore-discards-the-stored-choices.md.
+  So this command stops at the restore and the caller maps directly off it.
+
+  Candidate bodies are executed through Cmd_CommandExecute rather than by calling
+  Abc_NtkDch/Abc_NtkIf directly.  That is on purpose: Abc_CommandIf performs about
+  two hundred lines of parameter validation and LUT-library/DSD-manager set-up
+  before it reaches Abc_NtkIf, and a hand-rolled If_Par_t that differs from it in
+  one field would produce a *different but plausible* mapping -- exactly the kind of
+  silent divergence this project cannot afford in a scored artifact.  Going through
+  the command layer means `dcu` runs the same code as the script it replaces.]
+
+  SideEffects [Clears the fraig store on entry.]
+
+  SeeAlso     [Abc_CommandFraigStore, Abc_CommandFraigRestore]
+
+***********************************************************************/
+#define ABC_DCU_MAX_CAND 32
+
+typedef struct Abc_DcuCand_t_ Abc_DcuCand_t;
+struct Abc_DcuCand_t_
+{
+    const char * pName;
+    const char * pScript;   // applied to a duplicate of the starting network
+};
+
+// The vocabulary is the one harness/tools/dcunion.py defines; the two must agree or
+// the command and the driver stop being comparable.  `strash` is spelled out rather
+// than `st` so a candidate body does not depend on abc.rc being loaded (`dc2` is a
+// built-in; `resyn2` and `compress2rs` are aliases and do need it).
+static Abc_DcuCand_t s_AbcDcuCands[] =
+{
+    { "o",      ""                                  },
+    { "d8",     "dch; if -Z 6 -K 8; strash"          },
+    { "d8w",    "dch; if -Z 6 -K 8 -w; strash"       },
+    { "d11",    "dch; if -Z 6 -K 11; strash"         },
+    { "d11w",   "dch; if -Z 6 -K 11 -w; strash"      },
+    { "g",      "if -g; strash"                      },
+    { "dc2",    "dc2"                                },
+    { "dc2b",   "dc2; balance"                       },
+    { "resyn2", "resyn2"                             },
+    { "c2rs",   "compress2rs"                        },
+    { NULL,     NULL                                 }
+};
+
+static const char * Abc_DcuFindScript( const char * pName )
+{
+    int i;
+    for ( i = 0; s_AbcDcuCands[i].pName; i++ )
+        if ( !strcmp(pName, s_AbcDcuCands[i].pName) )
+            return s_AbcDcuCands[i].pScript;
+    return NULL;
+}
+
+static void Abc_DcuPrintKnown()
+{
+    int i;
+    Abc_Print( -2, "\t         known candidates:" );
+    for ( i = 0; s_AbcDcuCands[i].pName; i++ )
+        Abc_Print( -2, " %s", s_AbcDcuCands[i].pName );
+    Abc_Print( -2, "\n" );
+}
+
+int Abc_CommandDcUnion( Abc_Frame_t * pAbc, int argc, char ** argv )
+{
+    extern int Abc_NtkFraigStore( Abc_Ntk_t * pNtkAdd );
+    extern Abc_Ntk_t * Abc_NtkFraigRestore( int nPatsRand, int nPatsDyna, int nBTLimit );
+    extern void Abc_NtkFraigStoreClean();
+
+    Abc_Ntk_t * pNtk = Abc_FrameReadNtk(pAbc);
+    Abc_Ntk_t * pPre = NULL, * pCand, * pTemp, * pRes = NULL;
+    char * pLabels[ABC_DCU_MAX_CAND];
+    char * pScripts[ABC_DCU_MAX_CAND];
+    char * pSetCopy = NULL;
+    const char * pSet = NULL;
+    int nLutSizes[ABC_DCU_MAX_CAND], nLutSizeNum = 0;
+    int nCands = 0, nStored = 0, nIters = 1, nBTLimit = 1000, TimeOut = 0;
+    int fWide = 0, fArea = 0, fVerbose = 0, fFailed = 0;
+    int c, i, r;
+    abctime clkStart, clkCand;
+
+    Extra_UtilGetoptReset();
+    while ( ( c = Extra_UtilGetopt( argc, argv, "KCITBawvh" ) ) != EOF )
+    {
+        switch ( c )
+        {
+        case 'K':
+            if ( globalUtilOptind >= argc )
+            {
+                Abc_Print( -1, "Command line switch \"-K\" should be followed by an integer.\n" );
+                goto usage;
+            }
+            if ( nLutSizeNum == ABC_DCU_MAX_CAND )
+            {
+                Abc_Print( -1, "Too many -K switches.\n" );
+                goto usage;
+            }
+            nLutSizes[nLutSizeNum] = atoi(argv[globalUtilOptind]);
+            globalUtilOptind++;
+            if ( nLutSizes[nLutSizeNum] < 7 || nLutSizes[nLutSizeNum] > 11 )
+            {
+                Abc_Print( -1, "The decomposition cut size (-K) should be between 7 and 11.\n" );
+                goto usage;
+            }
+            nLutSizeNum++;
+            break;
+        case 'C':
+            if ( globalUtilOptind >= argc )
+            {
+                Abc_Print( -1, "Command line switch \"-C\" should be followed by a candidate set.\n" );
+                goto usage;
+            }
+            pSet = argv[globalUtilOptind];
+            globalUtilOptind++;
+            break;
+        case 'I':
+            if ( globalUtilOptind >= argc )
+            {
+                Abc_Print( -1, "Command line switch \"-I\" should be followed by an integer.\n" );
+                goto usage;
+            }
+            nIters = atoi(argv[globalUtilOptind]);
+            globalUtilOptind++;
+            if ( nIters < 1 )
+                goto usage;
+            break;
+        case 'T':
+            if ( globalUtilOptind >= argc )
+            {
+                Abc_Print( -1, "Command line switch \"-T\" should be followed by an integer.\n" );
+                goto usage;
+            }
+            TimeOut = atoi(argv[globalUtilOptind]);
+            globalUtilOptind++;
+            if ( TimeOut < 0 )
+                goto usage;
+            break;
+        case 'B':
+            if ( globalUtilOptind >= argc )
+            {
+                Abc_Print( -1, "Command line switch \"-B\" should be followed by an integer.\n" );
+                goto usage;
+            }
+            nBTLimit = atoi(argv[globalUtilOptind]);
+            globalUtilOptind++;
+            if ( nBTLimit < 0 )
+                goto usage;
+            break;
+        case 'a':
+            fArea ^= 1;
+            break;
+        case 'w':
+            fWide ^= 1;
+            break;
+        case 'v':
+            fVerbose ^= 1;
+            break;
+        case 'h':
+            goto usage;
+        default:
+            goto usage;
+        }
+    }
+
+    if ( pNtk == NULL )
+    {
+        Abc_Print( -1, "Empty network.\n" );
+        return 1;
+    }
+    if ( !Abc_NtkIsStrash(pNtk) )
+    {
+        Abc_Print( -1, "The current network is not an AIG. Run \"strash\" first.\n" );
+        return 1;
+    }
+
+    // resolve the candidate set
+    if ( pSet == NULL )
+        pSet = nLutSizeNum ? "o" : "o,d8,d11w,g,dc2,resyn2";
+    pSetCopy = Abc_UtilStrsav( (char *)pSet );
+    for ( c = 0; ; )
+    {
+        char * pTok = strtok( c++ ? NULL : pSetCopy, "," );
+        const char * pScript;
+        if ( pTok == NULL )
+            break;
+        if ( nCands == ABC_DCU_MAX_CAND )
+        {
+            Abc_Print( -1, "Too many candidates (at most %d).\n", ABC_DCU_MAX_CAND );
+            ABC_FREE( pSetCopy );
+            return 1;
+        }
+        pScript = Abc_DcuFindScript( pTok );
+        if ( pScript == NULL )
+        {
+            Abc_Print( -1, "Unknown candidate \"%s\".\n", pTok );
+            ABC_FREE( pSetCopy );
+            return 1;
+        }
+        pLabels[nCands]  = Abc_UtilStrsav( pTok );
+        pScripts[nCands] = Abc_UtilStrsav( (char *)pScript );
+        nCands++;
+    }
+    // -K appends one Ashenhurst-Curtis candidate per cut size, in the order given
+    for ( i = 0; i < nLutSizeNum; i++ )
+    {
+        char Buffer[64];
+        if ( nCands == ABC_DCU_MAX_CAND )
+        {
+            Abc_Print( -1, "Too many candidates (at most %d).\n", ABC_DCU_MAX_CAND );
+            ABC_FREE( pSetCopy );
+            return 1;
+        }
+        sprintf( Buffer, "dch; if -Z 6 -K %d%s; strash", nLutSizes[i], fWide ? " -w" : "" );
+        pScripts[nCands] = Abc_UtilStrsav( Buffer );
+        sprintf( Buffer, "d%d%s", nLutSizes[i], fWide ? "w" : "" );
+        pLabels[nCands] = Abc_UtilStrsav( Buffer );
+        nCands++;
+    }
+    ABC_FREE( pSetCopy );
+
+    // the store is global state; a command that inherited a half-filled one would
+    // merge networks its caller never asked for
+    Abc_NtkFraigStoreClean();
+
+    clkStart = Abc_Clock();
+    pPre = Abc_NtkDup( pNtk );
+    for ( r = 0; r < nIters && !fFailed; r++ )
+    {
+        nStored = 0;
+        for ( i = 0; i < nCands; i++ )
+        {
+            clkCand = Abc_Clock();
+            if ( TimeOut && (float)(Abc_Clock() - clkStart)/CLOCKS_PER_SEC >= (float)TimeOut )
+            {
+                Abc_Print( 0, "dcu: budget of %d sec exhausted, candidate \"%s\" dropped.\n",
+                    TimeOut, pLabels[i] );
+                continue;
+            }
+            pCand = Abc_NtkDup( pPre );
+            if ( pScripts[i][0] )
+            {
+                Abc_FrameReplaceCurrentNetwork( pAbc, pCand );
+                if ( Cmd_CommandExecute( pAbc, pScripts[i] ) )
+                {
+                    Abc_Print( -1, "dcu: candidate \"%s\" (\"%s\") failed.\n", pLabels[i], pScripts[i] );
+                    fFailed = 1;
+                    break;
+                }
+                pCand = Abc_NtkDup( Abc_FrameReadNtk(pAbc) );
+            }
+            if ( !Abc_NtkIsStrash(pCand) )
+            {
+                pTemp = pCand;
+                pCand = Abc_NtkStrash( pTemp, 0, 0, 0 );
+                Abc_NtkDelete( pTemp );
+            }
+            if ( !Abc_NtkFraigStore( pCand ) )
+            {
+                Abc_Print( -1, "dcu: storing candidate \"%s\" failed.\n", pLabels[i] );
+                Abc_NtkDelete( pCand );
+                fFailed = 1;
+                break;
+            }
+            if ( fVerbose )
+                Abc_Print( 1, "dcu: round %d candidate %2d %-8s and =%8d  lev =%5d  %8.2f sec\n",
+                    r + 1, i + 1, pLabels[i], Abc_NtkNodeNum(pCand), Abc_AigLevel(pCand),
+                    (float)(Abc_Clock() - clkCand)/CLOCKS_PER_SEC );
+            Abc_NtkDelete( pCand );
+            nStored++;
+        }
+        if ( fFailed )
+            break;
+        if ( nStored == 0 )
+        {
+            Abc_Print( -1, "dcu: every candidate was dropped, nothing to merge.\n" );
+            fFailed = 1;
+            break;
+        }
+
+        clkCand = Abc_Clock();
+        pRes = Abc_NtkFraigRestore( 0, 0, nBTLimit );
+        if ( pRes == NULL )
+        {
+            Abc_Print( -1, "dcu: fraig restoring has failed.\n" );
+            fFailed = 1;
+            break;
+        }
+        if ( fVerbose )
+            Abc_Print( 1, "dcu: round %d restored %d of %d  and =%8d  lev =%5d  choices =%7d  %8.2f sec\n",
+                r + 1, nStored, nCands, Abc_NtkNodeNum(pRes), Abc_AigLevel(pRes),
+                Abc_NtkGetChoiceNum(pRes), (float)(Abc_Clock() - clkCand)/CLOCKS_PER_SEC );
+
+        Abc_FrameReplaceCurrentNetwork( pAbc, pRes );
+        if ( r + 1 < nIters )
+        {
+            // the iterated variant of T-A3's `iter2`: expand this round's cover back
+            // into an AIG and carry it into the next round as one more candidate.
+            // Measured to buy essentially nothing (levels +0.31 %, LUTs -0.24 %,
+            // confidence interval spanning zero) -- kept so the shape is reproducible,
+            // not because it is recommended.
+            if ( Cmd_CommandExecute( pAbc, fArea ? "if -K 6 -a; strash" : "if -K 6; strash" ) )
+            {
+                Abc_Print( -1, "dcu: expanding round %d's cover failed.\n", r + 1 );
+                fFailed = 1;
+                break;
+            }
+            Abc_NtkDelete( pPre );
+            pPre = Abc_NtkDup( Abc_FrameReadNtk(pAbc) );
+        }
+    }
+
+    if ( pPre )
+        Abc_NtkDelete( pPre );
+    for ( i = 0; i < nCands; i++ )
+    {
+        ABC_FREE( pLabels[i] );
+        ABC_FREE( pScripts[i] );
+    }
+    if ( fFailed )
+    {
+        Abc_NtkFraigStoreClean();
+        return 1;
+    }
+    if ( fVerbose )
+        Abc_Print( 1, "dcu: total %8.2f sec\n", (float)(Abc_Clock() - clkStart)/CLOCKS_PER_SEC );
+    return 0;
+
+usage:
+    Abc_Print( -2, "usage: dcu [-C set] [-K num]... [-I num] [-T num] [-B num] [-awvh]\n" );
+    Abc_Print( -2, "\t         merges several candidate networks into one choice network\n" );
+    Abc_Print( -2, "\t         (the decomposition choice-union) and leaves it current.\n" );
+    Abc_Print( -2, "\t         Map DIRECTLY off the result -- do NOT run \"dch -f\" first,\n" );
+    Abc_Print( -2, "\t         which rebuilds its own choices and discards these.\n" );
+    Abc_Print( -2, "\t-C set : comma-separated candidate set [default = o,d8,d11w,g,dc2,resyn2]\n" );
+    Abc_DcuPrintKnown();
+    Abc_Print( -2, "\t-K num : add an Ashenhurst-Curtis candidate at cut size num (repeatable)\n" );
+    Abc_Print( -2, "\t-I num : number of union rounds [default = %d]\n", 1 );
+    Abc_Print( -2, "\t-T num : wall-clock budget in seconds; candidates that do not start\n" );
+    Abc_Print( -2, "\t         within it are dropped and reported [default = none].\n" );
+    Abc_Print( -2, "\t         The budget is checked BETWEEN candidates, so it cannot\n" );
+    Abc_Print( -2, "\t         interrupt one that has already begun -- for a hard\n" );
+    Abc_Print( -2, "\t         per-candidate limit use harness/tools/dcunion.py's\n" );
+    Abc_Print( -2, "\t         --cand-timeout, which runs each candidate in its own process.\n" );
+    Abc_Print( -2, "\t-B num : conflict limit used by the restore [default = %d]\n", 1000 );
+    Abc_Print( -2, "\t-a     : with -I, expand each round's cover with \"if -K 6 -a\" [default = \"if -K 6\"]\n" );
+    Abc_Print( -2, "\t-w     : make the -K candidates use the wide-cut variant (\"if -w\")\n" );
+    Abc_Print( -2, "\t-v     : print per-candidate statistics [default = %s]\n", fVerbose? "yes": "no" );
+    Abc_Print( -2, "\t-h     : print the command usage\n" );
     return 1;
 }
 
