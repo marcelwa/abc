@@ -20593,6 +20593,43 @@ static const char * Abc_DcuFindScript( const char * pName )
     return NULL;
 }
 
+// The FRAIG merge compares interfaces by name (Abc_NtkCompareSignals) and silently
+// stores a permutation when they disagree; the dch merge (Gia_ManChoiceMiter) compares
+// nothing at all and would silently miter output k of one candidate against output k of
+// another.  Both failure modes are silent, so the -g path checks the interface itself:
+// same count, same names, same positions.  Candidates are generated in-process from one
+// Abc_NtkDup of the starting network, so this must hold; it is checked because when it
+// does not hold nothing downstream complains.
+static int Abc_DcuPortsMatch( Abc_Ntk_t * pRef, Abc_Ntk_t * pCand )
+{
+    Abc_Obj_t * pObj;
+    int i;
+    if ( Abc_NtkCiNum(pRef) != Abc_NtkCiNum(pCand) || Abc_NtkCoNum(pRef) != Abc_NtkCoNum(pCand) )
+        return 0;
+    Abc_NtkForEachCi( pRef, pObj, i )
+        if ( strcmp( Abc_ObjName(pObj), Abc_ObjName(Abc_NtkCi(pCand, i)) ) )
+            return 0;
+    Abc_NtkForEachCo( pRef, pObj, i )
+        if ( strcmp( Abc_ObjName(pObj), Abc_ObjName(Abc_NtkCo(pCand, i)) ) )
+            return 0;
+    return 1;
+}
+
+// Abc_NtkGetChoiceNum counts the classes (nodes that head a chain of equivalents).
+// This counts the members: how many nodes the mapper can reach through a choice link.
+static int Abc_DcuChoiceNodeNum( Abc_Ntk_t * pNtk )
+{
+    Abc_Obj_t * pNode, * pTemp;
+    int i, Counter = 0;
+    if ( !Abc_NtkIsStrash(pNtk) )
+        return 0;
+    Abc_NtkForEachNode( pNtk, pNode, i )
+        if ( Abc_AigNodeIsChoice( pNode ) )
+            for ( pTemp = (Abc_Obj_t *)pNode->pData; pTemp; pTemp = (Abc_Obj_t *)pTemp->pData )
+                Counter++;
+    return Counter;
+}
+
 static void Abc_DcuPrintKnown()
 {
     int i;
@@ -20607,6 +20644,7 @@ int Abc_CommandDcUnion( Abc_Frame_t * pAbc, int argc, char ** argv )
     extern int Abc_NtkFraigStore( Abc_Ntk_t * pNtkAdd );
     extern Abc_Ntk_t * Abc_NtkFraigRestore( int nPatsRand, int nPatsDyna, int nBTLimit );
     extern void Abc_NtkFraigStoreClean();
+    extern Abc_Ntk_t * Abc_NtkFromDarChoices( Abc_Ntk_t * pNtkOld, Aig_Man_t * pMan );
 
     Abc_Ntk_t * pNtk = Abc_FrameReadNtk(pAbc);
     Abc_Ntk_t * pPre = NULL, * pDch = NULL, * pCand, * pTemp, * pRes = NULL;
@@ -20614,14 +20652,15 @@ int Abc_CommandDcUnion( Abc_Frame_t * pAbc, int argc, char ** argv )
     char * pScripts[ABC_DCU_MAX_CAND];
     char * pSetCopy = NULL;
     const char * pSet = NULL;
+    Vec_Ptr_t * vGias = NULL;
     int nLutSizes[ABC_DCU_MAX_CAND], nLutSizeNum = 0;
     int nCands = 0, nStored = 0, nIters = 1, nBTLimit = 1000, TimeOut = 0;
-    int fWide = 0, fArea = 0, fHoist = 0, fVerbose = 0, fFailed = 0;
+    int fWide = 0, fArea = 0, fHoist = 0, fGia = 0, fVerbose = 0, fFailed = 0;
     int c, i, r;
     abctime clkStart, clkCand;
 
     Extra_UtilGetoptReset();
-    while ( ( c = Extra_UtilGetopt( argc, argv, "KCITBadwvh" ) ) != EOF )
+    while ( ( c = Extra_UtilGetopt( argc, argv, "KCITBadgwvh" ) ) != EOF )
     {
         switch ( c )
         {
@@ -20692,6 +20731,9 @@ int Abc_CommandDcUnion( Abc_Frame_t * pAbc, int argc, char ** argv )
             break;
         case 'd':
             fHoist ^= 1;
+            break;
+        case 'g':
+            fGia ^= 1;
             break;
         case 'w':
             fWide ^= 1;
@@ -20771,6 +20813,8 @@ int Abc_CommandDcUnion( Abc_Frame_t * pAbc, int argc, char ** argv )
     for ( r = 0; r < nIters && !fFailed; r++ )
     {
         nStored = 0;
+        if ( fGia )
+            vGias = Vec_PtrAlloc( nCands );
         // -d: run `dch` once on the starting network and share it across every candidate
         // whose body begins with it.  Abc_NtkDup relinks choice nodes, so a duplicate of
         // the dch network carries the same choices; writing it out as AIGER would not
@@ -20844,7 +20888,31 @@ int Abc_CommandDcUnion( Abc_Frame_t * pAbc, int argc, char ** argv )
                 pCand = Abc_NtkStrash( pTemp, 0, 0, 0 );
                 Abc_NtkDelete( pTemp );
             }
-            if ( !Abc_NtkFraigStore( pCand ) )
+            if ( fGia )
+            {
+                Aig_Man_t * pAigCand;
+                if ( !Abc_DcuPortsMatch( pPre, pCand ) )
+                {
+                    Abc_Print( -1, "dcu: candidate \"%s\" does not match the starting network's interface.\n", pLabels[i] );
+                    Abc_NtkDelete( pCand );
+                    fFailed = 1;
+                    break;
+                }
+                if ( Abc_NtkGetChoiceNum(pCand) )
+                    Abc_Print( 0, "dcu: candidate \"%s\" carries %d choices; the dch miter drops them.\n",
+                        pLabels[i], Abc_NtkGetChoiceNum(pCand) );
+                pAigCand = Abc_NtkToDar( pCand, 0, 0 );
+                if ( pAigCand == NULL )
+                {
+                    Abc_Print( -1, "dcu: converting candidate \"%s\" to an AIG manager failed.\n", pLabels[i] );
+                    Abc_NtkDelete( pCand );
+                    fFailed = 1;
+                    break;
+                }
+                Vec_PtrPush( vGias, Gia_ManFromAig(pAigCand) );
+                Aig_ManStop( pAigCand );
+            }
+            else if ( !Abc_NtkFraigStore( pCand ) )
             {
                 Abc_Print( -1, "dcu: storing candidate \"%s\" failed.\n", pLabels[i] );
                 Abc_NtkDelete( pCand );
@@ -20873,14 +20941,62 @@ int Abc_CommandDcUnion( Abc_Frame_t * pAbc, int argc, char ** argv )
         }
 
         clkCand = Abc_Clock();
-        pRes = Abc_NtkFraigRestore( 0, 0, nBTLimit );
+        if ( fGia )
+        {
+            // The dch merge.  Where the FRAIG merge sweeps the stored networks pairwise
+            // against a growing FRAIG, this builds ONE miter of all candidates
+            // (Gia_ManChoiceMiter, output k of every candidate driven side by side) and
+            // hands it to the same engine `dch` uses: simulation-derived candidate
+            // equivalence classes, then SAT sweeping (Dch_ComputeChoices), then
+            // Dch_DeriveChoiceAig, which keeps one representative per proved class and
+            // hangs the rest off it as choices.
+            //
+            // Candidate order is the merge's only asymmetry and it is load-bearing.
+            // Gia_ManChoiceMiter emits the COs candidate-major inside each output, so
+            // Gia_ManToAigSkip(., nStored) keeps candidate 0's outputs and drops the
+            // rest; the class representatives are then candidate 0's nodes, because
+            // its cones are built first and so carry the lowest object IDs.  With the
+            // documented set `-C o,...` that is the original network, which is what the
+            // FRAIG merge also does (the original is stored first).  Note this is the
+            // OPPOSITE of `dch`'s own choice: Dar_NewChoiceSynthesis swaps its first and
+            // last snapshots so that the most-optimised one becomes the representative.
+            //
+            // This is not `dch -f` on the merged network.  That command rebuilds choices
+            // from the current network's representatives and discards what was merged in
+            // (knowledge/findings/2026-08-30-dch-f-after-fraig-restore-discards-the-
+            // stored-choices.md).  Here the candidates ARE the miter's snapshots, which
+            // is the engine's intended use.
+            Dch_Pars_t Pars, * pPars = &Pars;
+            Gia_Man_t * pMiter, * pGiaTemp;
+            Aig_Man_t * pAigMerge, * pAigTemp;
+            pMiter = Gia_ManChoiceMiter( vGias );
+            Vec_PtrForEachEntry( Gia_Man_t *, vGias, pGiaTemp, i )
+                Gia_ManStop( pGiaTemp );
+            Vec_PtrFree( vGias );
+            vGias = NULL;
+            pAigMerge = Gia_ManToAigSkip( pMiter, nStored );
+            Gia_ManStop( pMiter );
+            Dch_ManSetDefaultParams( pPars );
+            pPars->nBTLimit = nBTLimit;
+            pAigMerge = Dch_ComputeChoices( pAigTemp = pAigMerge, pPars );
+            Aig_ManStop( pAigTemp );
+            pRes = Abc_NtkFromDarChoices( pPre, pAigMerge );
+            Aig_ManStop( pAigMerge );
+        }
+        else
+            pRes = Abc_NtkFraigRestore( 0, 0, nBTLimit );
         if ( pRes == NULL )
         {
-            Abc_Print( -1, "dcu: fraig restoring has failed.\n" );
+            Abc_Print( -1, "dcu: %s has failed.\n", fGia ? "the dch merge" : "fraig restoring" );
             fFailed = 1;
             break;
         }
-        if ( fVerbose )
+        if ( fVerbose && fGia )
+            Abc_Print( 1, "dcu: round %d dch-merged %d of %d  and =%8d  lev =%5d  classes =%7d  choicenodes =%7d  %8.2f sec\n",
+                r + 1, nStored, nCands, Abc_NtkNodeNum(pRes), Abc_AigLevel(pRes),
+                Abc_NtkGetChoiceNum(pRes), Abc_DcuChoiceNodeNum(pRes),
+                (float)(Abc_Clock() - clkCand)/CLOCKS_PER_SEC );
+        else if ( fVerbose )
             Abc_Print( 1, "dcu: round %d restored %d of %d  and =%8d  lev =%5d  choices =%7d  %8.2f sec\n",
                 r + 1, nStored, nCands, Abc_NtkNodeNum(pRes), Abc_AigLevel(pRes),
                 Abc_NtkGetChoiceNum(pRes), (float)(Abc_Clock() - clkCand)/CLOCKS_PER_SEC );
@@ -20904,6 +21020,14 @@ int Abc_CommandDcUnion( Abc_Frame_t * pAbc, int argc, char ** argv )
         }
     }
 
+    if ( vGias )
+    {
+        Gia_Man_t * pGiaTemp;
+        Vec_PtrForEachEntry( Gia_Man_t *, vGias, pGiaTemp, i )
+            Gia_ManStop( pGiaTemp );
+        Vec_PtrFree( vGias );
+        vGias = NULL;
+    }
     if ( pDch )
         Abc_NtkDelete( pDch );
     if ( pPre )
@@ -20923,7 +21047,7 @@ int Abc_CommandDcUnion( Abc_Frame_t * pAbc, int argc, char ** argv )
     return 0;
 
 usage:
-    Abc_Print( -2, "usage: dcu [-C set] [-K num]... [-I num] [-T num] [-B num] [-awvh]\n" );
+    Abc_Print( -2, "usage: dcu [-C set] [-K num]... [-I num] [-T num] [-B num] [-adgwvh]\n" );
     Abc_Print( -2, "\t         merges several candidate networks into one choice network\n" );
     Abc_Print( -2, "\t         (the decomposition choice-union) and leaves it current.\n" );
     Abc_Print( -2, "\t         Map DIRECTLY off the result -- do NOT run \"dch -f\" first,\n" );
@@ -20938,10 +21062,15 @@ usage:
     Abc_Print( -2, "\t         interrupt one that has already begun -- for a hard\n" );
     Abc_Print( -2, "\t         per-candidate limit use harness/tools/dcunion.py's\n" );
     Abc_Print( -2, "\t         --cand-timeout, which runs each candidate in its own process.\n" );
-    Abc_Print( -2, "\t-B num : conflict limit used by the restore [default = %d]\n", 1000 );
+    Abc_Print( -2, "\t-B num : conflict limit used by the merge [default = %d]\n", 1000 );
     Abc_Print( -2, "\t-a     : with -I, expand each round's cover with \"if -K 6 -a\" [default = \"if -K 6\"]\n" );
     Abc_Print( -2, "\t-d     : run \"dch\" once and share it across the decomposition candidates.\n" );
     Abc_Print( -2, "\t         Only possible in-process: an AIGER round trip drops the choices.\n" );
+    Abc_Print( -2, "\t-g     : merge the candidates with the \"dch\" engine -- one choice miter\n" );
+    Abc_Print( -2, "\t         over all candidates, simulation plus SAT sweeping -- instead of\n" );
+    Abc_Print( -2, "\t         the 2005 FRAIG store/restore. Candidate 0 supplies the outputs\n" );
+    Abc_Print( -2, "\t         and the class representatives. A different sweeper finds a\n" );
+    Abc_Print( -2, "\t         different equivalence set, so this is NOT output-neutral.\n" );
     Abc_Print( -2, "\t-w     : make the -K candidates use the wide-cut variant (\"if -w\")\n" );
     Abc_Print( -2, "\t-v     : print per-candidate statistics [default = %s]\n", fVerbose? "yes": "no" );
     Abc_Print( -2, "\t-h     : print the command usage\n" );
